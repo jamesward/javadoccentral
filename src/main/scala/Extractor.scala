@@ -41,6 +41,11 @@ object Extractor:
 
   case class JavadocContentError(groupArtifactVersion: GroupArtifactVersion, path: String)
 
+  /** A jar that holds nothing but its manifest, so no entry can be read from it. Current
+   *  Kotlin Multiplatform releases (kotlinx-coroutines, okio, splitties) publish such a
+   *  javadoc jar, because Maven Central requires one, and host their API docs elsewhere. */
+  case class EmptyJar(groupArtifactVersion: GroupArtifactVersion)
+
   /** Re-exported here for backward compatibility; lives in the library. */
   type LatestNotFound = MavenCentral.LatestNotFound
   val LatestNotFound = MavenCentral.LatestNotFound
@@ -176,15 +181,21 @@ object Extractor:
   private def normalizePath(path: String): String =
     path.takeWhile(_ != '#')
 
+  /** Whether the jar holds no files besides `META-INF/` (see [[EmptyJar]]). */
+  def isEmptyJar(handle: JarCache.JarHandle): UIO[Boolean] =
+    handle.filterEntryNames(name => !name.startsWith("META-INF/") && !name.endsWith("/")).map(_.isEmpty)
+
   /** Read a single jar entry as a UTF-8 string, mapping a missing entry
-   *  to [[JavadocFileNotFound]]. */
+   *  to [[JavadocFileNotFound]], or to [[EmptyJar]] when the jar has no entries at all
+   *  (so the error can say that no `link` will work, rather than "pass a valid link"). */
   private def readEntryString(
     handle: JarCache.JarHandle,
     gav: GroupArtifactVersion,
     path: String,
-  ): IO[JavadocFileNotFound, String] =
-    handle.readEntryString(normalizePath(path))
-      .mapError(_ => JavadocFileNotFound(gav, path))
+  ): IO[JavadocFileNotFound | EmptyJar, String] =
+    handle.readEntryString(normalizePath(path)).catchAll: _ =>
+      isEmptyJar(handle).flatMap: empty =>
+        if empty then ZIO.fail(EmptyJar(gav)) else ZIO.fail(JavadocFileNotFound(gav, path))
 
   def parseScaladoc(contents: String): Either[String, Set[Content]] =
     import zio.json.*
@@ -473,7 +484,7 @@ object Extractor:
     Option(HtmlToMarkdown.convert(contentRoot.outerHtml()).content())
 
   def javadocSymbolContents(groupArtifactVersion: GroupArtifactVersion, path: String, linkBase: LinkBase):
-      ZIO[JavadocCache & Client & MavenCentralRepo, JarError | JavadocFileNotFound | JavadocContentError, String] =
+      ZIO[JavadocCache & Client & MavenCentralRepo, JarError | JavadocFileNotFound | JavadocContentError | EmptyJar, String] =
     defer:
       val cache    = ZIO.service[JavadocCache].run
       val handle   = cache.get(groupArtifactVersion).run
@@ -543,7 +554,7 @@ object Extractor:
   /** MCP convenience: the javadoc jar's index page as markdown, following
    *  [[indexTarget]] to the real overview when `index.html` is only a shell. */
   def index(groupArtifactVersion: GroupArtifactVersion):
-      ZIO[JavadocCache & Client & MavenCentralRepo, JarError | JavadocFileNotFound | JavadocContentError, String] =
+      ZIO[JavadocCache & Client & MavenCentralRepo, JarError | JavadocFileNotFound | JavadocContentError | EmptyJar, String] =
     defer:
       val handle    = javadocJar(groupArtifactVersion).run
       val indexHtml = readEntryString(handle, groupArtifactVersion, "index.html").run
@@ -551,7 +562,7 @@ object Extractor:
       javadocSymbolContents(groupArtifactVersion, page, LinkBase.Jar).run
 
   def sourceFileContents(groupArtifactVersion: GroupArtifactVersion, path: String):
-      ZIO[SourcesCache & Client & MavenCentralRepo, JarError | JavadocFileNotFound, String] =
+      ZIO[SourcesCache & Client & MavenCentralRepo, JarError | JavadocFileNotFound | EmptyJar, String] =
     defer:
       val cache  = ZIO.service[SourcesCache].run
       val handle = cache.get(groupArtifactVersion).run

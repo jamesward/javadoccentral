@@ -133,8 +133,15 @@ object MCP:
           s"${coordinates(e.gav)} yet (${e.reason}). This is temporary and not a problem with the " +
           "request: retry the same call in about 30 seconds."
 
-    def entry(kind: Jar)(e: Extractor.JarError | Extractor.JavadocFileNotFound | Extractor.JavadocContentError): String =
+    def entry(kind: Jar)(e: Extractor.JarError | Extractor.JavadocFileNotFound | Extractor.JavadocContentError | Extractor.EmptyJar): String =
       e match
+        case e: Extractor.EmptyJar =>
+          s"The ${kind.name} jar for ${coordinates(e.groupArtifactVersion)} is empty: it holds only a " +
+            "manifest, so it has no pages to read. Many Kotlin Multiplatform libraries publish an empty " +
+            s"${kind.name} jar and host their docs elsewhere. Use ${kind.alternativeListTool} instead" +
+            (kind match
+              case Jar.Javadoc => " (the source carries the KDoc/Javadoc comments), then get_source_file."
+              case Jar.Sources => ".")
         case e: Extractor.JavadocFileNotFound =>
           s"The ${kind.name} jar for ${coordinates(e.groupArtifactVersion)} has no entry '${e.path}'. " +
             s"Pass a `link` exactly as returned by ${kind.listTool} for this same version."

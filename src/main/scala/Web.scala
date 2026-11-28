@@ -181,13 +181,17 @@ object Web:
   object VersionPage:
     /** The requested version: the machine's input. */
     case class Open(gav: MavenCentral.GroupArtifactVersion)
-    /** The jar has no `index.html`, so the page lists its HTML files. */
-    private case class NoIndex(gav: MavenCentral.GroupArtifactVersion, files: Seq[String])
+    /** The jar has no `index.html`, so the page lists its HTML (or dokka GFM markdown) pages. */
+    private case class NoIndex(gav: MavenCentral.GroupArtifactVersion, files: ::[String])
+    /** The jar has no pages at all: usually a manifest-only jar (see `Extractor.EmptyJar`). */
+    private case class NoPages(gav: MavenCentral.GroupArtifactVersion)
     /** The version or its javadoc jar doesn't exist. */
     private case class NoJavadoc(gav: MavenCentral.GroupArtifactVersion)
 
     case class IndexPage private[VersionPage] (gav: MavenCentral.GroupArtifactVersion)
-    case class FileList private[VersionPage] (gav: MavenCentral.GroupArtifactVersion, versions: Seq[MavenCentral.Version], files: Seq[String])
+    case class FileList private[VersionPage] (gav: MavenCentral.GroupArtifactVersion, versions: Seq[MavenCentral.Version], files: ::[String])
+    /** The javadoc jar exists but documents nothing: the page points at the sources instead. */
+    case class EmptyJavadoc private[VersionPage] (gav: MavenCentral.GroupArtifactVersion, versions: Seq[MavenCentral.Version])
     case class Unavailable private[VersionPage] (gav: MavenCentral.GroupArtifactVersion)
     /** javadocs.dev is fetching too many other jars to fetch this one now. */
     case class Busy private[VersionPage] (gav: MavenCentral.GroupArtifactVersion)
@@ -195,23 +199,36 @@ object Web:
     /** Not even the artifact's versions can be listed: its artifact page explains. */
     case class NoSuchArtifact private[VersionPage] (gav: MavenCentral.GroupArtifactVersion)
 
-    type Page = IndexPage | FileList | Unavailable | Busy | MissingVersion | NoSuchArtifact
+    type Page = IndexPage | FileList | EmptyJavadoc | Unavailable | Busy | MissingVersion | NoSuchArtifact
 
-    private def open(open: Open): ZIO[MavenCache & Client & MavenCentralRepo & Extractor.JavadocCache, Nothing, IndexPage | NoIndex | Unavailable | Busy | NoJavadoc] =
+    private def open(open: Open): ZIO[MavenCache & Client & MavenCentralRepo & Extractor.JavadocCache, Nothing, IndexPage | NoIndex | NoPages | Unavailable | Busy | NoJavadoc] =
       val gav = open.gav
       Extractor.javadocJar(gav).flatMap: handle =>
         handle.hasEntry("index.html").flatMap: hasIndex =>
           if hasIndex then ZIO.succeed(IndexPage(gav))
-          else handle.filterEntryNames(_.endsWith(".html")).map(files => NoIndex(gav, files.toSeq.sorted))
+          else handle.filterEntryNames(isPage).map(files => pages(gav, files.toList.sorted))
       .catchAll:
         case _: JarCache.UpstreamUnavailableError                          => ZIO.succeed(Unavailable(gav))
         case _: Extractor.JarBusy                                          => ZIO.succeed(Busy(gav))
         case _: MavenCentral.NotFoundError | _: JarCache.UpstreamCorruptError => ZIO.succeed(NoJavadoc(gav))
 
+    private def isPage(name: String): Boolean =
+      name.endsWith(".html") || name.endsWith(".md")
+
+    private def pages(gav: MavenCentral.GroupArtifactVersion, files: List[String]): NoIndex | NoPages =
+      files match
+        case first :: rest => NoIndex(gav, ::(first, rest))
+        case Nil           => NoPages(gav)
+
     private def listFiles(noIndex: NoIndex): ZIO[MavenCache & MavenCentralRepo, Nothing, FileList] =
       val gav = noIndex.gav
       MavenCache.versions(gav.noVersion).orElseSucceed(Seq.empty)
         .map(FileList(gav, _, noIndex.files))
+
+    private def noPages(noPages: NoPages): ZIO[MavenCache & MavenCentralRepo, Nothing, EmptyJavadoc] =
+      val gav = noPages.gav
+      MavenCache.versions(gav.noVersion).orElseSucceed(Seq.empty)
+        .map(EmptyJavadoc(gav, _))
 
     private def noJavadoc(noJavadoc: NoJavadoc): ZIO[MavenCache & MavenCentralRepo, Nothing, MissingVersion | NoSuchArtifact | Unavailable] =
       val gav = noJavadoc.gav
@@ -223,8 +240,9 @@ object Web:
 
     val machine: StateMachine[MavenCache & Client & MavenCentralRepo & Extractor.JavadocCache, Nothing, Open, Page] =
       StateMachine.step(open)
-        .on[NoIndex, IndexPage | Unavailable | Busy | NoJavadoc](StateMachine.step(listFiles))
-        .on[NoJavadoc, FileList | IndexPage | Unavailable | Busy](StateMachine.step(noJavadoc))
+        .on[NoIndex, IndexPage | NoPages | Unavailable | Busy | NoJavadoc](StateMachine.step(listFiles))
+        .on[NoPages, FileList | IndexPage | Unavailable | Busy | NoJavadoc](StateMachine.step(noPages))
+        .on[NoJavadoc, FileList | EmptyJavadoc | IndexPage | Unavailable | Busy](StateMachine.step(noJavadoc))
         .named("version-page")
 
     def run(gav: MavenCentral.GroupArtifactVersion): ZIO[MavenCache & Client & MavenCentralRepo & Extractor.JavadocCache, Nothing, Page] =
@@ -236,6 +254,8 @@ object Web:
           Response.redirect(URL(gav.toPath / "index.html"))
         case FileList(gav, versions, files) =>
           Response.html(UI.page("javadocs.dev", UI.javadocFileList(gav.groupId, gav.artifactId, gav.version, versions, files)))
+        case EmptyJavadoc(gav, versions) =>
+          Response.html(UI.page("javadocs.dev", UI.emptyJavadoc(gav.groupId, gav.artifactId, gav.version, versions)))
         case Unavailable(_) =>
           upstreamUnavailable
         case Busy(_) =>
@@ -245,6 +265,26 @@ object Web:
         case NoSuchArtifact(gav) =>
           Response.redirect(URL(gav.groupId / gav.artifactId)) // todo: message
 
+  /** A version's symbol listing as markdown (`/llms/{g}/{a}/{v}`, and `/{g}/{a}/{v}` asked for
+   *  markdown). With no symbols it says so and points at the sources, instead of an empty list. */
+  def symbolsMarkdown(gav: MavenCentral.GroupArtifactVersion, contents: Set[Extractor.Content]): String =
+    val heading = s"# ${gav.groupId}:${gav.artifactId} ${gav.version}\n\n## Symbols\n\n"
+    if contents.isEmpty then
+      heading +
+        "The javadoc jar documents no symbols. Many Kotlin Multiplatform libraries publish an empty " +
+        "javadoc jar and host their API docs elsewhere; the sources jar carries the KDoc comments. " +
+        s"List its files with https://www.javadocs.dev/api/list-source-files?${gavQuery(gav)} " +
+        "or the MCP tool `list_source_files`."
+    else
+      heading + contents.toSeq.sortBy(_.fqn).map: c =>
+        s"- [${c.fqn}](https://www.javadocs.dev${gav.toPath}/${c.link}) (${c.kind})"
+      .mkString("\n")
+
+  /** `groupId=…&artifactId=…&version=…`, for REST API links. */
+  def gavQuery(gav: MavenCentral.GroupArtifactVersion): String =
+    QueryParams("groupId" -> gav.groupId.toString, "artifactId" -> gav.artifactId.toString, "version" -> gav.version.toString)
+      .encode.stripPrefix("?")
+
   def withVersion(groupId: MavenCentral.GroupId, artifactId: MavenCentral.ArtifactId, version: MavenCentral.Version, request: Request):
       Handler[MavenCache & Extractor.LatestCache & Client & MavenCentralRepo & Extractor.JavadocCache & SymbolIndex, Nothing, (MavenCentral.GroupId, MavenCentral.ArtifactId, MavenCentral.Version, Path, Request), Response] =
     val groupArtifactVersion = MavenCentral.GroupArtifactVersion(groupId, artifactId, version)
@@ -253,11 +293,7 @@ object Web:
       Handler.fromResponseZIO:
         defer:
           val contents = Extractor.javadocContents(groupArtifactVersion).run
-          val md = s"# $groupId:$artifactId $version\n\n## Symbols\n\n" +
-            contents.toSeq.sortBy(_.fqn).map: c =>
-              s"- [${c.fqn}](https://www.javadocs.dev${groupArtifactVersion.toPath}/${c.link}) (${c.kind})"
-            .mkString("\n")
-          markdownResponse(md)
+          markdownResponse(symbolsMarkdown(groupArtifactVersion, contents))
         .catchAll:
           case _: JarCache.UpstreamUnavailableError =>
             ZIO.succeed(upstreamUnavailable)
@@ -322,6 +358,7 @@ object Web:
     else if lower.endsWith(".gif")                            then MediaType.image.gif
     else if lower.endsWith(".jpg") || lower.endsWith(".jpeg") then MediaType.image.jpeg
     else if lower.endsWith(".txt")                            then MediaType.text.plain
+    else if lower.endsWith(".md")                             then MediaType.text.markdown
     else                                                           MediaType.application.`octet-stream`
 
   /** 503 for a jar Maven Central could not be reached for (network error,
@@ -366,6 +403,10 @@ object Web:
           case _: Extractor.JavadocContentError =>
             ZIO.succeed:
               Response.notFound((groupArtifactVersion.toPath ++ file).toString)
+          // The version page explains the empty jar.
+          case _: Extractor.EmptyJar =>
+            ZIO.succeed:
+              Response.redirect(URL(groupArtifactVersion.toPath))
     else
       // Small entries are served from memory and big ones streamed (see
       // `Extractor.javadocEntry`). Either way the response has a
@@ -805,11 +846,7 @@ object Web:
       ZIO.scoped:
         defer:
           val contents = Extractor.javadocContents(groupArtifactVersion).run
-          val md = s"# $gId:$aId $ver\n\n## Symbols\n\n" +
-            contents.toSeq.sortBy(_.fqn).map: c =>
-              s"- [${c.fqn}](https://www.javadocs.dev${groupArtifactVersion.toPath}/${c.link}) (${c.kind})"
-            .mkString("\n") + "\n"
-          Response.text(md)
+          Response.text(symbolsMarkdown(groupArtifactVersion, contents) + "\n")
       .catchAll:
         case _: JarCache.UpstreamUnavailableError =>
           ZIO.succeed(upstreamUnavailable)

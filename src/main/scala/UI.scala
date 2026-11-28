@@ -242,6 +242,24 @@ object UI:
       )
     )
 
+  def emptyJavadoc(groupId: MavenCentral.GroupId, artifactId: MavenCentral.ArtifactId, version: MavenCentral.Version, versions: Seq[MavenCentral.Version]): Html =
+    val query = Web.gavQuery(MavenCentral.GroupArtifactVersion(groupId, artifactId, version))
+    div(
+      needVersion(groupId, artifactId, if versions.isEmpty then Seq(version) else versions),
+      h3(s"The javadoc jar for $groupId:$artifactId $version is empty."),
+      p(
+        "It holds only a manifest, so there are no API docs to show. Many Kotlin Multiplatform libraries ",
+        "publish an empty javadoc jar (Maven Central requires one) and host their docs elsewhere.",
+      ),
+      p(
+        "The library's source, with its KDoc comments, is in its sources jar: list its files with the ",
+        a(href := s"/api/list-source-files?$query", "REST API"),
+        " or read them with the ",
+        a(href := "/mcp", "MCP server"),
+        ".",
+      ),
+    )
+
   // The one fact that stays constant no matter how each agent's config format
   // drifts: the Streamable HTTP endpoint. Referenced throughout the setup page.
   private val mcpEndpoint = "https://www.javadocs.dev/mcp"

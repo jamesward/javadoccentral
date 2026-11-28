@@ -31,9 +31,11 @@ import java.time.Duration as JDuration
  *  - **Okio** (`okio-jvm`): an empty javadoc jar, sources under `jvmMain/okio/`, and files big
  *    enough (`Buffer.kt`, ~22 KB) that agents need `grep` / line ranges.
  *
- * So for these libraries the javadoc side must answer cleanly (an empty listing, or a worded
- * "no javadoc jar" pointing at the sources tools, never a 5xx) and the sources side must
- * carry the agent. The Kotlin dokka HTML format (`scripts/pages.json`) is covered by
+ * Neither their POMs nor their Gradle `.module` metadata point anywhere else for docs (the
+ * `.module` files only declare `documentation`/`sources` variants), so on Maven Central the
+ * KDoc comments in the sources jars are the only docs. The javadoc side must say so, pointing
+ * at the sources tools (never a 5xx, and never "pass a valid link" when no link can work),
+ * and the sources side must carry the agent. The Kotlin dokka HTML format (`scripts/pages.json`) is covered by
  * `ExtractorSpec` / `McpSpec` with ktor-io-jvm.
  *
  * Versions are pinned, except where a test checks "latest", which compares against
@@ -189,7 +191,15 @@ object KotlinLibsSpec extends ZIOSpecDefault:
           case JavadocJar.Missing =>
             assertZIO(Extractor.index(lib.gav).exit)(failsWithA[NotFoundError])
           case JavadocJar.Empty =>
-            assertZIO(Extractor.index(lib.gav).exit)(failsWithA[Extractor.JavadocFileNotFound])
+            assertZIO(Extractor.index(lib.gav).exit)(failsWithA[Extractor.EmptyJar])
+      @@ MavenCentralRetry.aspect,
+
+      test("javadoc page: any link in an empty jar says the jar is empty"):
+        lib.javadoc match
+          case JavadocJar.Missing =>
+            assertZIO(Extractor.javadocSymbolContents(lib.gav, "index.html", Extractor.LinkBase.Jar).exit)(failsWithA[NotFoundError])
+          case JavadocJar.Empty =>
+            assertZIO(Extractor.javadocSymbolContents(lib.gav, "kotlinx/Anything.html", Extractor.LinkBase.Jar).exit)(failsWithA[Extractor.EmptyJar])
       @@ MavenCentralRetry.aspect,
 
       test("sources: Kotlin files laid out by source set, with sizes"):
@@ -227,6 +237,7 @@ object KotlinLibsSpec extends ZIOSpecDefault:
         ))).run
         val (symbols, symbolsBody) = get(apiUrl("list-javadoc-symbols", lib)).run
         val (index, indexBody)     = get(apiUrl("javadoc-index", lib)).run
+        val (page, pageBody)       = get(apiUrl("javadoc-symbol", lib, "link" -> "index.html")).run
         val (files, filesBody)     = get(apiUrl("list-source-files", lib)).run
         val (source, sourceBody)   = get(apiUrl("source-file", lib, "link" -> lib.sourceFile)).run
         val (grep, grepBody)       = get(apiUrl("source-file", lib, "link" -> lib.sourceFile, "grep" -> lib.declaration)).run
@@ -238,10 +249,11 @@ object KotlinLibsSpec extends ZIOSpecDefault:
             symbols.status == Status.NotFound && symbolsBody.contains("list_source_files") &&
               index.status == Status.NotFound && indexBody.contains("list_source_files")
           // An empty listing is an answer (the tool description tells agents to fall back
-          // to list_source_files); the index page doesn't exist.
+          // to list_source_files); reading a page says the jar is empty and where to go.
           case JavadocJar.Empty =>
             symbols.status == Status.Ok && symbolsBody.fromJson[List[Json]].toOption.exists(_.isEmpty) &&
-              index.status == Status.NotFound && indexBody.contains("index.html")
+              index.status == Status.NotFound && indexBody.contains("is empty") && indexBody.contains("list_source_files") &&
+              page.status == Status.NotFound && pageBody.contains("is empty") && !pageBody.contains("Pass a `link`")
 
         assertTrue(
           latest.status == Status.Ok,
@@ -272,8 +284,10 @@ object KotlinLibsSpec extends ZIOSpecDefault:
         val versionAnswered = lib.javadoc match
           // No javadoc jar: the "no javadoc" page, listing the versions that exist.
           case JavadocJar.Missing => version.status == Status.NotFound && html.contains(lib.gav.version.toString)
-          // An empty jar has no index.html, so the page lists its (zero) HTML files.
-          case JavadocJar.Empty   => version.status == Status.Ok && html.contains("does not contain an index.html")
+          // An empty jar: the page says so and links to the sources, not an empty file list.
+          case JavadocJar.Empty =>
+            version.status == Status.Ok && html.contains("is empty") && !html.contains("does not contain an index.html") &&
+              html.contains(s"/api/list-source-files?groupId=${lib.gav.groupId}")
 
         val indexAnswered = lib.javadoc match
           // No javadoc jar: back to the version page, which explains.
@@ -283,7 +297,9 @@ object KotlinLibsSpec extends ZIOSpecDefault:
 
         val llmsAnswered = lib.javadoc match
           case JavadocJar.Missing => llms.status == Status.NotFound
-          case JavadocJar.Empty   => llms.status == Status.Ok && llmsBody.contains(s"# ${lib.gav.groupId}:${lib.gav.artifactId} ${lib.gav.version}")
+          case JavadocJar.Empty   =>
+            llms.status == Status.Ok && llmsBody.contains(s"# ${lib.gav.groupId}:${lib.gav.artifactId} ${lib.gav.version}") &&
+              llmsBody.contains("documents no symbols") && llmsBody.contains("list_source_files")
 
         assertTrue(
           latest.status.isRedirection,
@@ -318,8 +334,9 @@ object KotlinLibsSpec extends ZIOSpecDefault:
           resultText(latest).contains(expectedLatest.toString),
           javadocAnswered,
           isError(index),
-          // A worded error, not zio-http-mcp's generic defect message.
+          // A worded error, not zio-http-mcp's generic defect message, pointing at the sources.
           resultText(index).contains(lib.gav.artifactId.toString),
+          resultText(index).contains("list_source_files"),
           !isError(files),
           resultText(files).contains(lib.sourceFile),
           files.structuredContent() != null,
@@ -334,6 +351,21 @@ object KotlinLibsSpec extends ZIOSpecDefault:
     suite("REST API")(libs.map(restApiTests)*),
     suite("browse")(libs.map(browseTests)*),
     suite("MCP")(libs.map(mcpTests)*),
+
+    // okio-jvm 3.0.0-3.16.0 publish dokka GFM javadoc: markdown pages, no index.html.
+    test("browse: a dokka GFM javadoc jar (okio-jvm 3.16.0) lists its markdown pages"):
+      val okio316 = versionPath(okio.copy(gav = gav("com.squareup.okio", "okio-jvm", "3.16.0")))
+      defer:
+        val (version, html) = get(URL(okio316)).run
+        val (page, md)      = get(URL(okio316 / "okio" / "okio" / "-buffer" / "index.md")).run
+        assertTrue(
+          version.status == Status.Ok,
+          html.contains("okio/okio/-buffer/index.md"),
+          page.status == Status.Ok,
+          page.header(Header.ContentType).exists(_.mediaType.matches(MediaType.text.markdown)),
+          md.contains("# Buffer"),
+        )
+    @@ MavenCentralRetry.aspect,
 
     // Known gap. Okio 3.0.0's javadoc jar is real documentation in dokka's GFM (markdown)
     // format: `okio/package-list` with `$dokka.location:` lines pointing at `.md` pages, and

@@ -34,6 +34,7 @@ object MachineStatesSpec extends ZIOSpecDefault:
         !typeChecks("""Web.ArtifactPage.SplitGroup(???)"""),
         !typeChecks("""Web.VersionPage.IndexPage(???)"""),
         !typeChecks("""Web.VersionPage.Busy(???)"""),
+        !typeChecks("""Web.VersionPage.EmptyJavadoc(???, ???)"""),
         !typeChecks("""Web.ArtifactPage.Unavailable(???, ???)"""),
       )
     ,
@@ -52,6 +53,7 @@ object MachineStatesSpec extends ZIOSpecDefault:
         !typeChecks("""val s: Web.ArtifactPage.NotAnArtifact = ???"""),
         !typeChecks("""Web.ArtifactPage.splitGroup(???)"""),
         !typeChecks("""val s: Web.VersionPage.NoJavadoc = ???"""),
+        !typeChecks("""val s: Web.VersionPage.NoPages = ???"""),
         !typeChecks("""Web.VersionPage.open(???)"""),
       )
   )

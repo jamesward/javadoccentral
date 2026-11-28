@@ -545,11 +545,16 @@ so keep it free of this app's types. In short:
   into 429s. The crawler-budget test builds its own default guard per attempt.
 - `KotlinLibsSpec` covers Kotlin libraries on every surface (Extractor, REST, browse,
   `/llms`, MCP). Current Kotlin Multiplatform releases (kotlinx-coroutines, okio,
-  splitties) publish no javadoc jar or an empty one (only a manifest), so their docs
-  answer with an empty listing / worded error and the sources tools carry the agent;
-  their sources jars are laid out by source set (`commonMain/`, `jvmMain/`). Older
-  dokka GFM javadoc (okio 3.0.0: `.md` pages, `$dokka.location:` package-list) isn't
-  parsed yet: a `@@ failing` test pins that gap; drop the aspect once it's supported.
+  splitties) publish no javadoc jar or an empty one (only a manifest), and neither
+  their POMs nor their Gradle `.module` files point at docs anywhere else (only
+  `documentation`/`sources` variants), so the KDoc in the sources jar is all there is.
+  Reading any entry of a manifest-only jar fails with `Extractor.EmptyJar`, worded
+  "is empty … use list_source_files", never "pass a valid link"; the version page
+  renders `VersionPage.EmptyJavadoc`, and `Web.symbolsMarkdown` says so on `/llms`.
+  Sources jars are laid out by source set (`commonMain/`, `jvmMain/`). okio-jvm
+  3.0.0–3.16.0 ship dokka GFM javadoc (`.md` pages, a `$dokka.location:` package-list):
+  the version page lists those pages and serves them as `text/markdown`, but symbols
+  aren't parsed yet: a `@@ failing` test pins that gap; drop the aspect once it's supported.
 - `MockInference.layer` as fallback when Heroku inference is unavailable
 - `TestAspect.withLiveClock`, `TestAspect.withLiveRandom`, `TestAspect.withLiveSystem` as needed
 - `TestAspect.sequential` for tests with shared state
