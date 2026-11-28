@@ -168,7 +168,7 @@ object SymbolSearch:
           case next :: rest => SymbolTiers(tiers.symbol, ::(next, rest))
           case Nil          => NotIndexed(tiers.symbol)
 
-    private def byAi(notIndexed: NotIndexed): ZIO[HerokuInference & Client & MavenCentralRepo & Extractor.JavadocCache & SymbolIndex & SymbolSearchGuard, SearchError, Found] =
+    private def byAi(notIndexed: NotIndexed): ZIO[HerokuInference & Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolIndex & SymbolSearchGuard, SearchError, Found] =
       aiSearchAndIndex(notIndexed.symbol).map(Found(_))
 
     /** The inner machine both machines below share: each tier in turn, until one matches. */
@@ -183,7 +183,7 @@ object SymbolSearch:
       .named("symbol-search")
 
     val machine: StateMachine[
-      SymbolIndex & HerokuInference & Client & MavenCentralRepo & Extractor.JavadocCache & SymbolSearchGuard,
+      SymbolIndex & HerokuInference & Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolSearchGuard,
       Throwable | SearchError, Query, Found,
     ] =
       StateMachine.step(byName)
@@ -194,7 +194,7 @@ object SymbolSearch:
   def symbolArtifacts(symbol: String): ZIO[SymbolIndex, Throwable, Set[MavenCentral.GroupArtifact]] =
     Resolution.symbols.run(symbol).mapError(_.error)
 
-  def search(symbol: String): ZIO[SymbolIndex & HerokuInference & Client & MavenCentralRepo & Extractor.JavadocCache & SymbolSearchGuard, SearchError, Set[MavenCentral.GroupArtifact]] =
+  def search(symbol: String): ZIO[SymbolIndex & HerokuInference & Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolSearchGuard, SearchError, Set[MavenCentral.GroupArtifact]] =
     Resolution.machine.run(Resolution.Query(symbol)).mapBoth(
       failed =>
         failed.error match
@@ -204,7 +204,7 @@ object SymbolSearch:
     )
 
   /** Asks AI search for the artifacts, keeps the real ones, and schedules indexing them. */
-  private def aiSearchAndIndex(symbol: String): ZIO[HerokuInference & Client & MavenCentralRepo & Extractor.JavadocCache & SymbolIndex & SymbolSearchGuard, SearchError, Set[MavenCentral.GroupArtifact]] =
+  private def aiSearchAndIndex(symbol: String): ZIO[HerokuInference & Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolIndex & SymbolSearchGuard, SearchError, Set[MavenCentral.GroupArtifact]] =
     defer:
       // `aiSearch` needs a `Scope` for its HTTP response body; that
       // scope is local to the AI call (the body is fully materialized
@@ -364,11 +364,11 @@ object SymbolSearch:
   // daemon. With `JarCache`'s append-only model the daemon's `JarHandle` stays
   // valid until app shutdown — no Scope coordination needed.
   def indexJavadocContents(groupArtifactVersion: MavenCentral.GroupArtifactVersion):
-    ZIO[Client & MavenCentralRepo & Extractor.JavadocCache & SymbolIndex & SymbolSearch.SymbolSearchGuard, Nothing, Unit] =
+    ZIO[Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolIndex & SymbolSearch.SymbolSearchGuard, Nothing, Unit] =
 
     val getContentsAndUpdateIndex =
       defer:
-        val (parseDuration, contents) = Extractor.javadocContents(groupArtifactVersion).timed.run
+        val (parseDuration, contents) = ApiDocs.contents(groupArtifactVersion).timed.run
         ZIO.logAnnotate(
           LogAnnotation("gav", groupArtifactVersion.toString),
           LogAnnotation("symbols", contents.size.toString),

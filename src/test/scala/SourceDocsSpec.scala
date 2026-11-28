@@ -1,0 +1,218 @@
+import SourceDocs.{Declaration, Kind, Member}
+import zio.test.*
+
+/** The source parsers on fixed inputs: no network, no database. */
+object SourceDocsSpec extends ZIOSpecDefault:
+
+  private val javaSource =
+    """package com.example.api;
+      |
+      |import java.util.List;
+      |
+      |/**
+      | * Parses <b>widgets</b> from text. Use {@code Widgets.parse("a")} or see {@link Widget#name() the name}.
+      | *
+      | * @param <T> the widget type
+      | * @since 1.2
+      | */
+      |@Deprecated
+      |public final class Widgets<T extends Widget> extends Base implements Comparable<Widgets<T>> {
+      |
+      |  /** The default separator. */
+      |  public static final String SEPARATOR = ",";
+      |
+      |  private int hidden;
+      |
+      |  /** Makes an empty one. */
+      |  public Widgets() {}
+      |
+      |  /**
+      |   * Parses one widget.
+      |   *
+      |   * @param text the text to read
+      |   * @return the widget, never null
+      |   * @throws IllegalArgumentException if {@code text} is blank
+      |   */
+      |  public static Widget parse(String text) throws IllegalArgumentException { return null; }
+      |
+      |  protected void reset() {}
+      |
+      |  void packagePrivate() {}
+      |
+      |  private void secret() {}
+      |
+      |  /** A nested option. */
+      |  public enum Mode {
+      |    /** Strict parsing. */ STRICT,
+      |    LENIENT;
+      |  }
+      |
+      |  private static class Hidden {}
+      |}
+      |
+      |interface Internal {
+      |  void notPublic();
+      |}
+      |""".stripMargin
+
+  private val javaInterface =
+    """package com.example.api;
+      |
+      |/** Something with a name. */
+      |public interface Named {
+      |  /** The name. */
+      |  String name();
+      |
+      |  private String helper() { return ""; }
+      |
+      |  /** Builder for names. */
+      |  class Builder {}
+      |}
+      |""".stripMargin
+
+  private val scala3Source =
+    """package com.example
+      |package json
+      |
+      |import scala.util.Try
+      |
+      |/**
+      | * A JSON value. See [[Json.Null]] and [[https://json.org the spec]].
+      | *
+      | * {{{
+      | * Json.parse("1")
+      | * }}}
+      | *
+      | * @tparam A unused
+      | * @param raw the raw text,
+      | *   which may span lines
+      | */
+      |sealed abstract class Json[A](raw: String) extends Product:
+      |  /** The value's '''type''' name. */
+      |  def typeName: String
+      |
+      |  /** Renders it. */
+      |  final def render(indent: Int = 2): String = raw
+      |
+      |  private def secret: Int = 1
+      |
+      |  val size: Int = raw.length
+      |
+      |/** Constructors. */
+      |object Json:
+      |  /** The null value. */
+      |  case object Null extends Json[Unit]("null"):
+      |    def typeName = "null"
+      |
+      |  given ordering: Ordering[Json[?]] = Ordering.by(_.size)
+      |
+      |  extension (j: Json[?])
+      |    /** Whether it's null. */
+      |    def isNull: Boolean = j == Null
+      |
+      |/** A colour. */
+      |enum Colour:
+      |  /** Red. */
+      |  case Red
+      |  case Green, Blue
+      |
+      |/** Parses JSON text. */
+      |def parse(text: String): Try[Json[?]] = ???
+      |
+      |private[json] def internal(): Unit = ()
+      |""".stripMargin
+
+  private val scala2Source =
+    """package com.example.legacy
+      |
+      |/** A Scala 2 trait. */
+      |trait Legacy {
+      |  /** Does it, procedure-style. */
+      |  def run(): Unit
+      |  protected def help(x: Int) = x
+      |}
+      |
+      |package object legacy {
+      |  /** An alias. */
+      |  type Id[A] = A
+      |}
+      |""".stripMargin
+
+  private def find(decls: List[Declaration], fqn: String): Option[Declaration] = decls.find(_.fqn == fqn)
+  private def member(decl: Option[Declaration], name: String): Option[Member] = decl.flatMap(_.members.find(_.name == name))
+
+  def spec = suite("SourceDocs")(
+    test("Java: public types with signatures, docs and public/protected members"):
+      val decls   = SourceDocs.parse("src/main/java/com/example/api/Widgets.java", javaSource)
+      val widgets = find(decls, "com.example.api.Widgets")
+      val parse   = member(widgets, "parse")
+      val names   = widgets.toList.flatMap(_.members.map(_.name))
+      assertTrue(
+        decls.map(_.fqn).toSet == Set("com.example.api.Widgets", "com.example.api.Widgets.Mode"),
+        widgets.exists(_.kind == Kind.Class),
+        widgets.exists(_.line == 11), // the annotation starts the declaration
+        widgets.exists(_.path == "src/main/java/com/example/api/Widgets.java"),
+        widgets.exists(_.signature == "@Deprecated public final class Widgets<T extends Widget> extends Base implements Comparable<Widgets<T>>"),
+        widgets.flatMap(_.doc).exists(d => d.contains("**widgets**") && d.contains("`Widgets.parse(\"a\")`") && d.contains("`the name`")),
+        widgets.flatMap(_.doc).exists(_.contains("**Since**\n- 1.2")),
+        names.toSet == Set("SEPARATOR", "Widgets", "parse", "reset"),
+        member(widgets, "SEPARATOR").exists(_.signature == "public static final String SEPARATOR"),
+        parse.exists(_.signature == "public static Widget parse(String text) throws IllegalArgumentException"),
+        parse.exists(_.kind == Kind.Method),
+        parse.flatMap(_.doc).exists(d => d.startsWith("Parses one widget.") && d.contains("**Parameters**\n- `text` the text to read") &&
+          d.contains("**Returns**\n- the widget, never null") && d.contains("- `IllegalArgumentException` if `text` is blank")),
+        member(find(decls, "com.example.api.Widgets.Mode"), "STRICT").flatMap(_.doc).contains("Strict parsing."),
+        member(find(decls, "com.example.api.Widgets.Mode"), "LENIENT").exists(_.kind == Kind.EnumConstant),
+      )
+    ,
+    test("Java: interface members are public unless private"):
+      val decls = SourceDocs.parse("Named.java", javaInterface)
+      val named = find(decls, "com.example.api.Named")
+      assertTrue(
+        named.exists(_.kind == Kind.Interface),
+        named.toList.flatMap(_.members.map(_.name)) == List("name"),
+        find(decls, "com.example.api.Named.Builder").isDefined,
+      )
+    ,
+    test("Scala 3: classes, objects, enums, top-level defs, givens and extensions, with Scaladoc"):
+      val decls = SourceDocs.parse("com/example/json/Json.scala", scala3Source)
+      val json  = find(decls, "com.example.json.Json")
+      val obj   = decls.filter(_.fqn == "com.example.json.Json").find(_.kind == Kind.Object)
+      val cls   = decls.filter(_.fqn == "com.example.json.Json").find(_.kind == Kind.Class)
+      assertTrue(
+        decls.map(_.fqn).toSet == Set("com.example.json.Json", "com.example.json.Json.Null", "com.example.json.Colour", "com.example.json.parse"),
+        json.isDefined,
+        cls.exists(_.signature == "sealed abstract class Json[A](raw: String) extends Product"),
+        cls.exists(_.line == 17),
+        cls.flatMap(_.doc).exists(d => d.contains("`Json.Null`") && d.contains("[the spec](https://json.org)") && d.contains("```scala\n")),
+        cls.flatMap(_.doc).exists(_.contains("- `raw` the raw text,\nwhich may span lines")),
+        cls.flatMap(_.doc).exists(_.contains("**Type parameters**\n- `A` unused")),
+        cls.toList.flatMap(_.members.map(_.name)) == List("typeName", "render", "size"),
+        member(cls, "render").exists(_.signature == "final def render(indent: Int = 2): String"),
+        member(cls, "typeName").flatMap(_.doc).contains("The value's **type** name."),
+        member(cls, "size").exists(m => m.kind == Kind.Val && m.signature == "val size: Int"),
+        obj.toList.flatMap(_.members.map(_.name)).contains("ordering"),
+        member(obj, "isNull").flatMap(_.doc).contains("Whether it's null."),
+        member(obj, "ordering").exists(_.signature == "given ordering: Ordering[Json[?]]"),
+        member(find(decls, "com.example.json.Colour"), "Red").flatMap(_.doc).contains("Red."),
+        member(find(decls, "com.example.json.Colour"), "Green, Blue").isDefined,
+        find(decls, "com.example.json.parse").exists(d => d.kind == Kind.Def && d.signature == "def parse(text: String): Try[Json[?]]" && d.doc.contains("Parses JSON text.")),
+      )
+    ,
+    test("Scala 2: braces, procedure-ish members, package objects"):
+      val decls  = SourceDocs.parse("Legacy.scala", scala2Source)
+      val legacy = find(decls, "com.example.legacy.Legacy")
+      assertTrue(
+        legacy.exists(l => l.kind == Kind.Trait && l.signature == "trait Legacy" && l.doc.contains("A Scala 2 trait.")),
+        legacy.toList.flatMap(_.members.map(_.name)) == List("run", "help"),
+        member(find(decls, "com.example.legacy.legacy"), "Id").exists(m => m.kind == Kind.Type && m.doc.contains("An alias.")),
+      )
+    ,
+    test("files that aren't Java or Scala, or don't parse, give nothing"):
+      assertTrue(
+        SourceDocs.parse("module-info.java", "module foo {}").isEmpty,
+        SourceDocs.parse("Foo.kt", "class Foo").isEmpty,
+        SourceDocs.parse("Broken.java", "public class {{{").isEmpty,
+        SourceDocs.parse("Broken.scala", "class ((((").isEmpty,
+      )
+  )

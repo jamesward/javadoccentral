@@ -486,7 +486,7 @@ so keep it free of this app's types. In short:
   machine: one parallel filter, then a straight `latest → index` in a daemon.
 - Draw the topology in the machine's scaladoc.
 - Machines: `SymbolSearch.Indexing`, `.Resolution`, `.NameSearch`,
-  `Extractor.Detection`, `Web.ArtifactPage`, `Web.VersionPage`. Single-step
+  `Extractor.Detection`, `Web.ArtifactPage`, `Web.VersionPage`, `ApiDocs`. Single-step
   handlers (one fetch plus error mapping) stay plain ZIO.
 - Test a machine through its public `machine`/`run` only. Produce hard-to-reach
   outcomes with real conditions (`IndexingSpec`: a held guard entry for `Busy`, a
@@ -669,6 +669,43 @@ so keep it free of this app's types. In short:
   is unavailable, and the sitemaps query by group (`allGroupIds`,
   `groupArtifactsIn`), never the whole `artifact` table per request.
 
+
+### Docs read from sources jars
+
+When a version publishes no javadoc jar, or one that lists no symbols (log4j-api
+3.0.0-beta2, quarkus-core 4.0.1, circe-core_3 0.15.0-M1), its Java and Scala API
+is read from the sources jar instead:
+
+- `SourceDocs` (pure): JavaParser for `.java`, scalameta for `.scala` (Scala 3, then
+  2.13, then 2.12 dialects). **Parsers only**, no symbol solver, compiler or
+  evaluation, so a hostile jar can only cost parse time; limits on file size,
+  declarations and members bound that, and a `StackOverflowError` skips the file.
+  It yields public/protected types (and Scala top-level definitions) with their
+  signature, doc comment rendered as markdown, and public members. Kotlin isn't
+  read yet. Bump `SourceDocs.parserVersion` when the output changes: stored rows
+  from an older parser are parsed again.
+- `SourceDocsStore`: Postgres (`V3__source_docs.sql`: `source_docs` per version,
+  `source_doc` per declaration, members as jsonb, inserted with one
+  `jsonb_to_recordset`), so a version is parsed once (`SourceDocsFallbackSpec`
+  counts "Sources parsed" logs). One parse at a time (a semaphore: a big jar takes
+  seconds and ~100MB of transient heap), on a daemon shared by concurrent requests;
+  a request waits `Extractor.missWait` and then gets `JarBusy` (503, retry). Pruned
+  daily after 30 days unread. A version with no Java/Scala is stored with 0
+  declarations, so Kotlin-only jars aren't re-read. Coordinates holding NUL skip
+  the database, as in `MavenCache` (`MalformedCoordinatesSpec` caught the WARN).
+- `ApiDocs` (a `StateMachine`): javadoc symbols if any, else the sources. MCP, REST,
+  `/llms` and the symbol index call `ApiDocs.contents` / `.page` / `.index`, not
+  `Extractor` directly. A declaration's `link` is `source-docs/<fqn>` (`$` suffix
+  for a Scala object, which can share its companion's fqn); `page` only falls back
+  for such links, and an unknown one is `JavadocFileNotFound`, not a re-parse.
+  `/llms` links them to `/api/javadoc-symbol`. The browse HTML pages don't show
+  them yet.
+- scalameta is the **2.13 build** (`CrossVersion.for3Use2_13`): zio-direct (via
+  quill-util → scalafmt) already puts `scalameta_2.13` on the compile classpath,
+  and a `_3` and a `_2.13` build can't coexist. Depending on the `scalameta`
+  umbrella module moves the whole family to one version (4.4.29 → 4.17.4);
+  zio-direct's compile-error messages (formatted by scalafmt) still render. Its
+  `sourcecode_2.13` is excluded for the `sourcecode_3` already present.
 
 ### Maven Central access
 

@@ -277,8 +277,15 @@ object Web:
         "or the MCP tool `list_source_files`."
     else
       heading + contents.toSeq.sortBy(_.fqn).map: c =>
-        s"- [${c.fqn}](https://www.javadocs.dev${gav.toPath}/${c.link}) (${c.kind})"
+        s"- [${c.fqn}](${symbolUrl(gav, c.link)}) (${c.kind})"
       .mkString("\n")
+
+  /** Where a symbol's docs are read: its page in the javadoc jar, or, for one read from
+   *  the sources (no usable javadoc jar), the REST API. */
+  private def symbolUrl(gav: MavenCentral.GroupArtifactVersion, link: String): String =
+    if SourceDocs.idOf(link).isDefined then
+      s"https://www.javadocs.dev/api/javadoc-symbol?${gavQuery(gav)}&" + QueryParams("link" -> link).encode.stripPrefix("?")
+    else s"https://www.javadocs.dev${gav.toPath}/$link"
 
   /** `groupId=…&artifactId=…&version=…`, for REST API links. */
   def gavQuery(gav: MavenCentral.GroupArtifactVersion): String =
@@ -286,13 +293,13 @@ object Web:
       .encode.stripPrefix("?")
 
   def withVersion(groupId: MavenCentral.GroupId, artifactId: MavenCentral.ArtifactId, version: MavenCentral.Version, request: Request):
-      Handler[MavenCache & Extractor.LatestCache & Client & MavenCentralRepo & Extractor.JavadocCache & SymbolIndex, Nothing, (MavenCentral.GroupId, MavenCentral.ArtifactId, MavenCentral.Version, Path, Request), Response] =
+      Handler[MavenCache & Extractor.LatestCache & Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolIndex, Nothing, (MavenCentral.GroupId, MavenCentral.ArtifactId, MavenCentral.Version, Path, Request), Response] =
     val groupArtifactVersion = MavenCentral.GroupArtifactVersion(groupId, artifactId, version)
 
     if acceptsMarkdown(request) then
       Handler.fromResponseZIO:
         defer:
-          val contents = Extractor.javadocContents(groupArtifactVersion).run
+          val contents = ApiDocs.contents(groupArtifactVersion).run
           markdownResponse(symbolsMarkdown(groupArtifactVersion, contents))
         .catchAll:
           case _: JarCache.UpstreamUnavailableError =>
@@ -320,7 +327,7 @@ object Web:
       else
         Handler.fromResponseZIO:
           defer:
-            val contents = Extractor.javadocContents(groupArtifactVersion).run
+            val contents = ApiDocs.contents(groupArtifactVersion).run
             import zio.json.*
             Response.json(contents.toJson)
           .catchAll:
@@ -380,7 +387,7 @@ object Web:
     )
 
   def withFile(groupId: MavenCentral.GroupId, artifactId: MavenCentral.ArtifactId, version: MavenCentral.Version, file: Path, request: Request):
-      Handler[Client & MavenCentralRepo & SymbolIndex & Extractor.JavadocCache & SymbolSearch.SymbolSearchGuard, Nothing, (MavenCentral.GroupId, MavenCentral.ArtifactId, MavenCentral.Version, Path, Request), Response] =
+      Handler[Client & MavenCentralRepo & SymbolIndex & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolSearch.SymbolSearchGuard, Nothing, (MavenCentral.GroupId, MavenCentral.ArtifactId, MavenCentral.Version, Path, Request), Response] =
     val groupArtifactVersion = MavenCentral.GroupArtifactVersion(groupId, artifactId, version)
 
     // todo: reduce duplication on error handling
@@ -510,7 +517,7 @@ object Web:
     string("version").transformOrFailLeft(versionExtractor)(_.toString)
 
   def withVersionAndFile(groupId: MavenCentral.GroupId, artifactId: MavenCentral.ArtifactId, version: MavenCentral.Version, path: Path, request: Request):
-      Handler[MavenCache & Extractor.LatestCache & Extractor.JavadocCache & Extractor.SourcesCache & Client & MavenCentralRepo & SymbolIndex & HerokuInference & SymbolSearch.SymbolSearchGuard, Nothing, (MavenCentral.GroupId, MavenCentral.ArtifactId, MavenCentral.Version, Path, Request), Response] =
+      Handler[MavenCache & Extractor.LatestCache & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & Client & MavenCentralRepo & SymbolIndex & HerokuInference & SymbolSearch.SymbolSearchGuard, Nothing, (MavenCentral.GroupId, MavenCentral.ArtifactId, MavenCentral.Version, Path, Request), Response] =
     trailingSlashRedirect(request).map(_.toHandler).getOrElse:
       if path.isEmpty then
         withVersion(groupId, artifactId, version, request)
@@ -529,7 +536,7 @@ object Web:
         val param = URL.root.setQueryParams(q).toString.stripSuffix("=")
         Response(Status.MovedPermanently, Headers(Header.Location.name -> param))
 
-  def index(request: Request): Handler[SymbolIndex & HerokuInference & Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SymbolSearch.SymbolSearchGuard, Nothing, Request, Response] =
+  def index(request: Request): Handler[SymbolIndex & HerokuInference & Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolSearch.SymbolSearchGuard, Nothing, Request, Response] =
     indexQueryRedirect(request).map(_.toHandler).getOrElse {
     request.queryParameters.map.keys.filterNot(_ == "groupId").headOption.fold(Response.html(UI.page("javadocs.dev", UI.index)).addHeader("Link", UI.linkHeaderValue).toHandler):
       query =>
@@ -840,12 +847,12 @@ object Web:
     .catchAll: _ =>
       Response(status = Status.NotFound, body = Body.fromString(s"Artifact $gId:$aId not found")).toHandler
 
-  def llmsVersion(gId: MavenCentral.GroupId, aId: MavenCentral.ArtifactId, ver: MavenCentral.Version, @unused request: Request): Handler[Client & MavenCentralRepo & Extractor.JavadocCache & SymbolIndex, Nothing, (MavenCentral.GroupId, MavenCentral.ArtifactId, MavenCentral.Version, Request), Response] =
+  def llmsVersion(gId: MavenCentral.GroupId, aId: MavenCentral.ArtifactId, ver: MavenCentral.Version, @unused request: Request): Handler[Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolIndex, Nothing, (MavenCentral.GroupId, MavenCentral.ArtifactId, MavenCentral.Version, Request), Response] =
     val groupArtifactVersion = MavenCentral.GroupArtifactVersion(gId, aId, ver)
     Handler.fromResponseZIO:
       ZIO.scoped:
         defer:
-          val contents = Extractor.javadocContents(groupArtifactVersion).run
+          val contents = ApiDocs.contents(groupArtifactVersion).run
           Response.text(symbolsMarkdown(groupArtifactVersion, contents) + "\n")
       .catchAll:
         case _: JarCache.UpstreamUnavailableError =>
@@ -921,7 +928,7 @@ object Web:
       )
 
 
-  val app: Routes[MavenCache & Extractor.LatestCache & Extractor.JavadocCache & Extractor.SourcesCache & Client & MavenCentralRepo & SymbolIndex & HerokuInference & SymbolSearch.SymbolSearchGuard, Response] =
+  val app: Routes[MavenCache & Extractor.LatestCache & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & Client & MavenCentralRepo & SymbolIndex & HerokuInference & SymbolSearch.SymbolSearchGuard, Response] =
     // `statelessRoutes` from zio-http-mcp only registers POST/GET/DELETE on /mcp.
     // Its `GET /mcp` unconditionally 405s (the stateless transport offers no
     // server→client SSE stream). We replace *only* that exact `GET /mcp` with a
@@ -953,7 +960,7 @@ object Web:
     // Content-Length header) for HEAD responses.
     val getOrHead: Method = Method.GET #| Method.HEAD
 
-    val appRoutes = Routes[MavenCache & Extractor.LatestCache & Extractor.JavadocCache & Extractor.SourcesCache & Client & MavenCentralRepo & SymbolIndex & HerokuInference & SymbolSearch.SymbolSearchGuard, Nothing](
+    val appRoutes = Routes[MavenCache & Extractor.LatestCache & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & Client & MavenCentralRepo & SymbolIndex & HerokuInference & SymbolSearch.SymbolSearchGuard, Nothing](
       getOrHead / Root -> Handler.fromFunctionHandler[Request](index),
       getOrHead / "favicon.ico" -> Handler.fromResource("favicon.ico").orDie,
       getOrHead / "favicon.png" -> Handler.fromResource("favicon.png").orDie,
@@ -1020,5 +1027,5 @@ object Web:
   // or tell a script from a browser. The guard (see `JavadocsGuard`) sits
   // outermost, so every log line of a request, including "Downloading jar",
   // carries client_ip / guard_tier; it also logs a per-minute guard_stats.
-  val appWithMiddleware: Routes[Guard & MavenCache & Extractor.JavadocCache & Extractor.SourcesCache & Extractor.LatestCache & Client & MavenCentralRepo & SymbolIndex & HerokuInference & SymbolSearch.SymbolSearchGuard, Response] =
+  val appWithMiddleware: Routes[Guard & MavenCache & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & Extractor.LatestCache & Client & MavenCentralRepo & SymbolIndex & HerokuInference & SymbolSearch.SymbolSearchGuard, Response] =
     app @@ immutableAssetNotModified @@ immutableAssetCacheHeaders @@ Middleware.requestLogging(loggedRequestHeaders = ClientId.identifyingHeaders) @@ headStripBody @@ Guard.fromEnvironment

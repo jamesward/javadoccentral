@@ -176,7 +176,8 @@ object App extends ZIOAppDefault:
     // are released when the cache layer's scope closes at app shutdown.
     val background =
       logCacheStats.repeat(Schedule.spaced(statsInterval)).forkDaemon *>
-        MavenCache.prune.repeat(Schedule.spaced(1.day)).forkDaemon
+        MavenCache.prune.repeat(Schedule.spaced(1.day)).forkDaemon *>
+        SourceDocsStore.prune.repeat(Schedule.spaced(1.day)).forkDaemon
     (background *> Server.serve(Web.appWithMiddleware)).provide(
       server,
       clientLayer,
@@ -187,6 +188,7 @@ object App extends ZIOAppDefault:
       Db.fromEnv,
       SymbolIndex.layer,
       MavenCache.layer,
+      SourceDocsStore.layer,
       SymbolSearch.herokuInferenceLayer,
       JavadocsGuard.layer,
       symbolSearchGuardLayer,

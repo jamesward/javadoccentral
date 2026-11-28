@@ -101,7 +101,7 @@ object KotlinLibsSpec extends ZIOSpecDefault:
 
   private val ff = Header.Custom("X-Forwarded-For", "192.168.1.101")
 
-  private def get(url: URL): ZIO[Guard & MavenCache & Extractor.JavadocCache & Extractor.SourcesCache & Extractor.LatestCache & Client & MavenCentralRepo & SymbolIndex & SymbolSearch.HerokuInference & SymbolSearch.SymbolSearchGuard & Scope, Nothing, (Response, String)] =
+  private def get(url: URL): ZIO[Guard & MavenCache & SourceDocsStore & Extractor.JavadocCache & Extractor.SourcesCache & Extractor.LatestCache & Client & MavenCentralRepo & SymbolIndex & SymbolSearch.HerokuInference & SymbolSearch.SymbolSearchGuard & Scope, Nothing, (Response, String)] =
     Web.appWithMiddleware.runZIO(Request.get(url).addHeader(ff)).flatMap: response =>
       response.body.asString.orDie.map(response -> _)
 
@@ -476,6 +476,7 @@ object KotlinLibsSpec extends ZIOSpecDefault:
     PostgresContainer.freshDatabase,
     SymbolIndex.layer,
     MavenCache.layer,
+    SourceDocsStore.layer,
     SymbolSearch.herokuInferenceLayer.orElse(MockInference.layer),
     suiteGuard,
     App.symbolSearchGuardLayer,

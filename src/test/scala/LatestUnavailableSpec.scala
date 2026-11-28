@@ -20,7 +20,7 @@ object LatestUnavailableSpec extends ZIOSpecDefault:
     ZLayer.fromZIO(Server.install(Routes(Method.ANY / trailing -> Handler.status(Status.ServiceUnavailable)))).flatMap: port =>
       MavenCentral.MavenCentralRepo.custom(mirrors = List(MavenCentral.Mirror(URL.decode(s"http://localhost:${port.get}/maven2/").toOption.get, authoritative = true, MavenCentral.Listings.Html)))
 
-  private def get(path: Path, headers: Header*): ZIO[Scope & Guard & MavenCache & Extractor.JavadocCache & Extractor.SourcesCache & Extractor.LatestCache & Client & MavenCentral.MavenCentralRepo & SymbolIndex & SymbolSearch.HerokuInference & SymbolSearch.SymbolSearchGuard, Nothing, (Response, String)] =
+  private def get(path: Path, headers: Header*): ZIO[Scope & Guard & MavenCache & SourceDocsStore & Extractor.JavadocCache & Extractor.SourcesCache & Extractor.LatestCache & Client & MavenCentral.MavenCentralRepo & SymbolIndex & SymbolSearch.HerokuInference & SymbolSearch.SymbolSearchGuard, Nothing, (Response, String)] =
     Web.appWithMiddleware.runZIO(Request.get(URL(path)).addHeaders(Headers(ip +: headers))).flatMap(r => r.body.asString.orDie.map(r -> _))
 
   def spec = suite("LatestUnavailable")(
@@ -58,6 +58,7 @@ object LatestUnavailableSpec extends ZIOSpecDefault:
     PostgresContainer.freshDatabase,
     SymbolIndex.layer,
     MavenCache.layer,
+    SourceDocsStore.layer,
     MockInference.layer,
     JavadocsGuard.layer,
     App.symbolSearchGuardLayer,

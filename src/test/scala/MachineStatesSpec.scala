@@ -22,6 +22,7 @@ object MachineStatesSpec extends ZIOSpecDefault:
         typeChecks("""Extractor.Detection.machine.run(Extractor.Detection.Jar(???, ???))"""),
         typeChecks("""Web.ArtifactPage.machine.run(Web.ArtifactPage.Lookup(???, ???))"""),
         typeChecks("""Web.VersionPage.machine.run(Web.VersionPage.Open(???))"""),
+        typeChecks("""ApiDocs.machine.run(ApiDocs.Request(???))"""),
       )
     ,
     test("output states can only be built by their machine"):
@@ -35,6 +36,8 @@ object MachineStatesSpec extends ZIOSpecDefault:
         !typeChecks("""Web.VersionPage.IndexPage(???)"""),
         !typeChecks("""Web.VersionPage.Busy(???)"""),
         !typeChecks("""Web.VersionPage.EmptyJavadoc(???, ???)"""),
+        !typeChecks("""ApiDocs.FromSources(???, ???)"""),
+        !typeChecks("""ApiDocs.Undocumented(???, ???)"""),
         !typeChecks("""Web.ArtifactPage.Unavailable(???, ???)"""),
       )
     ,
@@ -54,6 +57,8 @@ object MachineStatesSpec extends ZIOSpecDefault:
         !typeChecks("""Web.ArtifactPage.splitGroup(???)"""),
         !typeChecks("""val s: Web.VersionPage.NoJavadoc = ???"""),
         !typeChecks("""val s: Web.VersionPage.NoPages = ???"""),
+        !typeChecks("""val s: ApiDocs.Unusable = ???"""),
+        !typeChecks("""ApiDocs.sources(???)"""),
         !typeChecks("""Web.VersionPage.open(???)"""),
       )
   )

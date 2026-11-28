@@ -43,7 +43,7 @@ object JarBusySpec extends ZIOSpecDefault:
         val misses = Bulkhead.make(maxInFlightCalls = 1, maxQueueing = 0).run
         Extractor.JavadocCache(cache, misses)
 
-  private def get(path: Path): ZIO[Scope & Guard & MavenCache & Extractor.JavadocCache & Extractor.SourcesCache & Extractor.LatestCache & Client & MavenCentralRepo & SymbolIndex & SymbolSearch.HerokuInference & SymbolSearch.SymbolSearchGuard, Nothing, (Response, String)] =
+  private def get(path: Path): ZIO[Scope & Guard & MavenCache & SourceDocsStore & Extractor.JavadocCache & Extractor.SourcesCache & Extractor.LatestCache & Client & MavenCentralRepo & SymbolIndex & SymbolSearch.HerokuInference & SymbolSearch.SymbolSearchGuard, Nothing, (Response, String)] =
     Web.appWithMiddleware.runZIO(Request.get(URL(path)).addHeader(ip)).flatMap(r => r.body.asString.orDie.map(r -> _))
 
 
@@ -89,6 +89,7 @@ object JarBusySpec extends ZIOSpecDefault:
     PostgresContainer.freshDatabase,
     SymbolIndex.layer,
     MavenCache.layer,
+    SourceDocsStore.layer,
     MockInference.layer,
     ZLayer.scopedEnvironment(
       ZIO.withConfigProvider(ConfigProvider.fromMap(Map("GUARD_NEW_KEYS_PER_CLIENT" -> "10000")).orElse(ConfigProvider.defaultProvider)):

@@ -651,6 +651,7 @@ object AppSpec extends ZIOSpecDefault:
     PostgresContainer.freshDatabase,
     SymbolIndex.layer,
     MavenCache.layer,
+    SourceDocsStore.layer,
     SymbolSearch.herokuInferenceLayer.orElse(MockInference.layer),
     suiteGuard,
     App.symbolSearchGuardLayer,

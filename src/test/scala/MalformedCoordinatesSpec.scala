@@ -62,6 +62,7 @@ object MalformedCoordinatesSpec extends ZIOSpecDefault:
     PostgresContainer.freshDatabase,
     SymbolIndex.layer,
     MavenCache.layer,
+    SourceDocsStore.layer,
     MockInference.layer,
     ZLayer.scopedEnvironment(
       ZIO.withConfigProvider(ConfigProvider.fromMap(Map("GUARD_NEW_KEYS_PER_CLIENT" -> "10000")).orElse(ConfigProvider.defaultProvider)):

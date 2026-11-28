@@ -410,6 +410,7 @@ object FileServingSpec extends ZIOSpecDefault:
     PostgresContainer.freshDatabase,
     SymbolIndex.layer,
     MavenCache.layer,
+    SourceDocsStore.layer,
     MockInference.layer,
     JavadocsGuard.layer,
     App.symbolSearchGuardLayer,

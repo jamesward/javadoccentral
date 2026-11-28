@@ -21,6 +21,7 @@ object AppTest extends ZIOAppDefault:
       PostgresContainer.freshDatabase,
       SymbolIndex.layer,
       MavenCache.layer,
+      SourceDocsStore.layer,
       SymbolSearch.herokuInferenceLayer.orElse(MockInference.layer),
       JavadocsGuard.layer,
       App.symbolSearchGuardLayer,

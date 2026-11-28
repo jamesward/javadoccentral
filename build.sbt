@@ -96,6 +96,15 @@ libraryDependencies ++= Seq(
 
   "dev.kreuzberg" % "html-to-markdown" % "3.7.2",
 
+  // Source-derived docs when a library publishes no (or an empty) javadoc jar
+  // (`SourceDocs`). Parsers only: neither compiles, resolves or runs the code.
+  "com.github.javaparser" % "javaparser-core" % "3.28.2",
+  // The 2.13 build: zio-direct (via quill-util) already brings scalameta_2.13 for
+  // scalafmt, and _3 and _2.13 builds of one library can't share a classpath.
+  // Its sourcecode_2.13 is left out for the sourcecode_3 already here, as quill-util does.
+  ("org.scalameta" %% "scalameta" % "4.17.4").cross(CrossVersion.for3Use2_13)
+    .excludeAll(ExclusionRule("com.lihaoyi", "sourcecode_2.13")),
+
   "dev.zio" %% "zio-test"           % zioVersion % Test,
   "dev.zio" %% "zio-test-sbt"       % zioVersion % Test,
   "com.dimafeng" %% "testcontainers-scala-postgresql" % "0.44.1" % Test,

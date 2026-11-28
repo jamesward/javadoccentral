@@ -1,0 +1,187 @@
+import Db.given
+import SourceDocs.{Declaration, Kind, Member, Summary}
+import com.augustnagro.magnum.*
+import com.augustnagro.magnum.pg.PgCodec.given
+import com.augustnagro.magnum.ziomagnum.*
+import com.jamesward.zio_mavencentral.MavenCentral
+import com.jamesward.zio_mavencentral.MavenCentral.{GroupArtifactVersion, MavenCentralRepo}
+import zio.*
+import zio.concurrent.ConcurrentMap
+import zio.direct.*
+import zio.http.Client
+import zio.json.*
+
+import javax.sql.DataSource
+
+/**
+ * Docs read from sources jars ([[SourceDocs]]), kept in Postgres (`V3__source_docs.sql`) so
+ * each version is parsed once, with at most one parse running at a time (parsing a big jar
+ * takes seconds and ~100MB of transient heap).
+ *
+ * [[parsed]] answers from Postgres, or parses the version on a daemon fiber that keeps
+ * going if the request gives up: concurrent requests for one version share it, and one
+ * that waits longer than `Extractor.missWait` gets `JarBusy` (a 503 "retry"), like a slow
+ * jar fetch. If Postgres is unavailable (logged), versions are parsed again on each request.
+ */
+case class SourceDocsStore(
+  dataSource: DataSource,
+  inFlight: ConcurrentMap[GroupArtifactVersion, Promise[Extractor.JarError, Option[List[Summary]]]],
+  parsing: Semaphore,
+)
+
+object SourceDocsStore:
+
+  /** Versions not read for this long are pruned. */
+  val unusedFor: Duration = 30.days
+
+  val layer: ZLayer[DataSource, Nothing, SourceDocsStore] =
+    ZLayer.fromZIO:
+      defer:
+        SourceDocsStore(
+          ZIO.service[DataSource].run,
+          ConcurrentMap.empty[GroupArtifactVersion, Promise[Extractor.JarError, Option[List[Summary]]]].run,
+          Semaphore.make(1).run,
+        )
+
+  type Env = SourceDocsStore & Extractor.SourcesCache & Client & MavenCentralRepo
+
+  /**
+   * The version's declarations, from Postgres or by parsing its sources jar; `None` when it
+   * has no sources jar. An empty list: the sources hold no Java or Scala.
+   */
+  def parsed(gav: GroupArtifactVersion): ZIO[Env, Extractor.JarError, Option[List[Summary]]] =
+    summaries(gav).flatMap:
+      case Some(stored) => ZIO.some(stored)
+      case None         => parseShared(gav)
+
+  private def parseShared(gav: GroupArtifactVersion): ZIO[Env, Extractor.JarError, Option[List[Summary]]] =
+    defer:
+      val store   = ZIO.service[SourceDocsStore].run
+      val promise = Promise.make[Extractor.JarError, Option[List[Summary]]].run
+      val running = store.inFlight.putIfAbsent(gav, promise).run
+      if running.isEmpty then
+        store.parsing.withPermit(parseAndSave(gav))
+          .intoPromise(promise)
+          .ensuring(store.inFlight.remove(gav))
+          .forkDaemon.run
+      running.getOrElse(promise).await
+        .timeoutFail(Extractor.JarBusy(gav, s"its sources are still being read after ${Extractor.missWait.render}"))(Extractor.missWait)
+        .run
+
+  private def parseAndSave(gav: GroupArtifactVersion): ZIO[Env, Extractor.JarError, Option[List[Summary]]] =
+    // Another parse may have saved it while this one waited for the permit.
+    summaries(gav).flatMap:
+      case Some(stored) => ZIO.some(stored)
+      case None =>
+        sources(gav).flatMap:
+          case None => ZIO.none
+          case Some(files) =>
+            defer:
+              val (took, declarations) = ZIO.succeedBlocking(SourceDocs.parseAll(files)).timed.run
+              ZIO.logAnnotate(
+                LogAnnotation("gav", gav.toString),
+                LogAnnotation("files", files.size.toString),
+                LogAnnotation("declarations", declarations.size.toString),
+                LogAnnotation("durationMs", took.toMillis.toString),
+              )(ZIO.logInfo("Sources parsed")).run
+              save(gav, declarations).run
+              Some(declarations.map(summary))
+
+  /** The Java and Scala files of the version's sources jar; `None` if it has none. */
+  private def sources(gav: GroupArtifactVersion): ZIO[Env, Extractor.JarError, Option[List[(String, String)]]] =
+    ZIO.serviceWithZIO[Extractor.SourcesCache](_.get(gav)).foldZIO(
+      {
+        case _: MavenCentral.NotFoundError => ZIO.none
+        case other                         => ZIO.fail(other)
+      },
+      handle =>
+        handle.filterEntrySizes(name => SourceDocs.language(name).isDefined).flatMap: sizes =>
+          val wanted = sizes.collect { case (name, size) if size.forall(_ <= SourceDocs.maxFileBytes) => name }.toList.sorted
+          ZIO.foreach(wanted)(name => handle.readEntryString(name).map(name -> _).option).map(read => Some(read.flatten)),
+    )
+
+  private def summary(d: Declaration): Summary =
+    Summary(SourceDocs.id(d), d.fqn, d.kind, d.signature)
+
+  // ---- Postgres ----
+
+  /** Postgres text can't hold NUL, which malformed coordinates can carry: those skip
+   *  the database (as in `MavenCache`), and are never parsed anyway (no such jar). */
+  private def storable(gav: GroupArtifactVersion): Boolean =
+    !gav.toString.contains('\u0000')
+
+  private def withDb[A](gav: GroupArtifactVersion, what: String, fallback: => A)(f: DataSource ?=> Task[A]): ZIO[SourceDocsStore, Nothing, A] =
+    if !storable(gav) then ZIO.succeed(fallback)
+    else
+      ZIO.serviceWithZIO[SourceDocsStore](store => f(using store.dataSource))
+        .catchAllCause(cause => ZIO.logWarningCause(s"Source docs $what failed", cause).as(fallback))
+
+  private case class SummaryRow(id: String, fqn: String, kind: String, signature: String) derives DbCodec
+  private case class DeclarationRow(fqn: String, kind: String, signature: String, path: String, line: Int, doc: Option[String], members: String) derives DbCodec
+
+  /** What `jsonb_to_recordset` reads to insert a version's declarations in one statement. */
+  private case class JsonRow(id: String, fqn: String, kind: String, signature: String, path: String, line: Int, doc: Option[String], members: List[Member]) derives JsonEncoder
+
+  private def kindOf(name: String): Kind =
+    Kind.values.find(_.toString == name).getOrElse(Kind.Class)
+
+  /** The stored summaries, if the current parser stored them; `None` otherwise, or if
+   *  Postgres is unavailable. */
+  def summaries(gav: GroupArtifactVersion): ZIO[SourceDocsStore, Nothing, Option[List[Summary]]] =
+    val (g, a, v) = (gav.groupId.toString, gav.artifactId.toString, gav.version.toString)
+    defer:
+      val stored = withDb(gav, "read", false):
+        sql"""select 1 from source_docs where group_id = $g and artifact_id = $a and version = $v
+              and parser_version = ${SourceDocs.parserVersion}""".zQuery[Int].map(_.nonEmpty)
+      .run
+      if !stored then None
+      else
+        touch(gav).run
+        withDb(gav, "read", Option.empty[List[Summary]]):
+          sql"""select id, fqn, kind, signature from source_doc
+                where group_id = $g and artifact_id = $a and version = $v order by fqn""".zQuery[SummaryRow]
+            .map(rows => Some(rows.toList.map(r => Summary(r.id, r.fqn, kindOf(r.kind), r.signature))))
+        .run
+
+  /** One stored declaration, by [[SourceDocs.id]]. */
+  def declaration(gav: GroupArtifactVersion, id: String): ZIO[SourceDocsStore, Nothing, Option[Declaration]] =
+    val (g, a, v) = (gav.groupId.toString, gav.artifactId.toString, gav.version.toString)
+    withDb(gav, "read", Option.empty[Declaration]):
+      sql"""select fqn, kind, signature, path, line, doc, members::text from source_doc
+            where group_id = $g and artifact_id = $a and version = $v and id = $id""".zQuery[DeclarationRow]
+        .map(_.headOption.map: r =>
+          Declaration(r.fqn, kindOf(r.kind), r.signature, r.path, r.line, r.doc, r.members.fromJson[List[Member]].getOrElse(Nil)))
+
+  /** Replaces the version's declarations, in one transaction. */
+  def save(gav: GroupArtifactVersion, declarations: List[Declaration]): ZIO[SourceDocsStore, Nothing, Unit] =
+    val (g, a, v) = (gav.groupId.toString, gav.artifactId.toString, gav.version.toString)
+    // Postgres text can't hold NUL, even escaped in jsonb.
+    val json = declarations.map(d => JsonRow(SourceDocs.id(d), d.fqn, d.kind.toString, d.signature, d.path, d.line, d.doc, d.members))
+      .toJson.replace("\\u0000", "")
+    withDb(gav, "write", ()):
+      transaction("save source docs"):
+        defer:
+          sql"delete from source_docs where group_id = $g and artifact_id = $a and version = $v".zUpdate.run
+          sql"""insert into source_docs (group_id, artifact_id, version, parser_version, declarations)
+                values ($g, $a, $v, ${SourceDocs.parserVersion}, ${declarations.size})""".zUpdate.run
+          sql"""insert into source_doc (group_id, artifact_id, version, id, fqn, kind, signature, path, line, doc, members)
+                select $g, $a, $v, r.id, r.fqn, r.kind, r.signature, r.path, r.line, r.doc, r.members
+                from jsonb_to_recordset($json::jsonb)
+                  as r(id text, fqn text, kind text, signature text, path text, line int, doc text, members jsonb)""".zUpdate.run
+          ()
+
+  /** Marks a version read, at most once a day. */
+  private def touch(gav: GroupArtifactVersion): ZIO[SourceDocsStore, Nothing, Unit] =
+    val (g, a, v) = (gav.groupId.toString, gav.artifactId.toString, gav.version.toString)
+    withDb(gav, "touch", ()):
+      sql"""update source_docs set accessed_at = now()
+            where group_id = $g and artifact_id = $a and version = $v and accessed_at < now() - interval '1 day'""".zUpdate.unit
+
+  /** Deletes versions not read in [[unusedFor]] (their declarations cascade). */
+  val prune: ZIO[SourceDocsStore, Nothing, Unit] =
+    val days = unusedFor.toDays.toInt
+    defer:
+      val versions = ZIO.serviceWithZIO[SourceDocsStore](store =>
+        sql"delete from source_docs where accessed_at < now() - make_interval(days => $days)".zUpdate(using store.dataSource)
+      ).catchAllCause(cause => ZIO.logWarningCause("Source docs prune failed", cause).as(0)).run
+      ZIO.logAnnotate(LogAnnotation("versions", versions.toString))(ZIO.logInfo("Source docs pruned")).run

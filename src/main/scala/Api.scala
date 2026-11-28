@@ -122,7 +122,7 @@ object Api:
       val gav = GroupArtifactVersion(g, a, v)
       ZIO.scoped(defer:
         SymbolSearch.indexJavadocContents(gav).run
-        Extractor.index(gav).run
+        ApiDocs.index(gav).run
       ).mapError(apiError(ErrorMessages.entry(Jar.Javadoc)))
 
   private val listJavadocSymbolsRoute =
@@ -131,13 +131,13 @@ object Api:
       val gav = GroupArtifactVersion(g, a, v)
       ZIO.scoped(defer:
         SymbolSearch.indexJavadocContents(gav).run
-        Extractor.filterContents(Extractor.javadocContents(gav).run, filter)
+        Extractor.filterContents(ApiDocs.contents(gav).run, filter)
       ).mapError(apiError(ErrorMessages.jar(Jar.Javadoc)))
 
   private val javadocSymbolRoute =
     javadocSymbolEndpoint.implement: (input: (GroupId, ArtifactId, Version, String)) =>
       val (g, a, v, link) = input
-      ZIO.scoped(Extractor.javadocSymbolContents(GroupArtifactVersion(g, a, v), link, Extractor.LinkBase.Jar))
+      ZIO.scoped(ApiDocs.page(GroupArtifactVersion(g, a, v), link))
         .mapError(apiError(ErrorMessages.entry(Jar.Javadoc)))
 
   private val listSourceFilesRoute =

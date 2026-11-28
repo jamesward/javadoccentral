@@ -195,7 +195,9 @@ object MCP:
       "Maven Central artifact version, converted to plain text/markdown. " +
       "Useful for orienting yourself in an unfamiliar library: it lists the " +
       "top-level packages, modules, and (for Scaladoc) often a curated " +
-      "overview. Use this before drilling into specific symbols. " +
+      "overview. Use this before drilling into specific symbols. When the " +
+      "version publishes no usable javadoc jar, the index lists the Java and " +
+      "Scala declarations read from its sources jar instead. " +
       "Works against the live Maven Central catalog — you do not need to " +
       "download the javadoc jar."
 
@@ -211,10 +213,12 @@ object MCP:
       "list_source_files whenever you only need class/type names. Pass " +
       "`filter` (e.g. a class name) to get only the matching entries: large " +
       "libraries list hundreds of symbols, so filtering saves a lot of " +
-      "context when you are looking for one type. Only " +
-      "if this returns NotFoundError because no javadoc jar was published, " +
-      "or an empty list because the published jar is empty, " +
-      "fall back to list_source_files. Works against the live Maven " +
+      "context when you are looking for one type. When a version publishes " +
+      "no javadoc jar or an empty one, the Java and Scala types are read from " +
+      "its sources jar instead (their `link`s start with `source-docs/`), so " +
+      "this still works. Only if this returns NotFoundError or an empty list " +
+      "(e.g. a Kotlin-only library without javadoc), fall back to " +
+      "list_source_files. Works against the live Maven " +
       "Central catalog with no local install, build, or checkout required."
 
     val getJavadocSymbol: String =
@@ -223,7 +227,9 @@ object MCP:
       "HTML. Pass the `link` value returned by list_javadoc_symbols. " +
       "Navigation and links to external sites are stripped; the links that " +
       "remain point at other pages of the same jar and can be passed back " +
-      "as `link` to follow them. " +
+      "as `link` to follow them. A `source-docs/` link gives the type's " +
+      "signature, doc comment and public members as read from the sources " +
+      "jar, with the source path and line to pass to get_source_file. " +
       "Use this when you need to know what a class, method, or field does " +
       "and what its parameters mean for any library on Maven Central — " +
       "without downloading or unzipping the javadoc jar yourself."
@@ -310,7 +316,7 @@ object MCP:
         ZIO.scoped:
           defer:
             SymbolSearch.indexJavadocContents(input).run
-            Extractor.index(input).run
+            ApiDocs.index(input).run
       .mapError(ErrorMessages.entry(ErrorMessages.Jar.Javadoc))
 
   val listJavadocSymbolsTool = McpTool("list_javadoc_symbols")
@@ -321,7 +327,7 @@ object MCP:
         ZIO.scoped:
           defer:
             SymbolSearch.indexJavadocContents(input.gav).run
-            Extractor.filterContents(Extractor.javadocContents(input.gav).run, input.filter)
+            Extractor.filterContents(ApiDocs.contents(input.gav).run, input.filter)
       .mapError(ErrorMessages.jar(ErrorMessages.Jar.Javadoc))
 
   val getJavadocSymbolTool = McpTool("get_javadoc_symbol")
@@ -331,7 +337,7 @@ object MCP:
       val groupArtifactVersion = GroupArtifactVersion(input.groupId, input.artifactId, input.version)
       logMcp("get_javadoc_symbol", input.toString):
         ZIO.scoped:
-          Extractor.javadocSymbolContents(groupArtifactVersion, input.link, Extractor.LinkBase.Jar)
+          ApiDocs.page(groupArtifactVersion, input.link)
       .mapError(ErrorMessages.entry(ErrorMessages.Jar.Javadoc))
 
   val listSourceFilesTool = McpTool("list_source_files")
