@@ -237,6 +237,59 @@ object Extractor:
       .flatMap: contents =>
         ZIO.fromEither(parseKotlindoc(contents)).orElseFail(JavadocFormatFailure())
 
+  private val dokkaLocation = "$dokka.location:"
+  private val pointingToDeclaration = "/PointingToDeclaration/"
+  /** Dokka writes a unit separator between a location's DRI and its page path. */
+  private val dokkaPathSeparator = '\u001f'
+
+  /** `text` split at the first `/` (the rest is empty if there is none). No `split`: see
+   *  [[filterContents]] on AllValuesAreNullable. */
+  private def splitSlash(text: String): (String, String) =
+    val i = text.indexOf('/')
+    if i < 0 then (text, "") else (text.substring(0, i), text.substring(i + 1))
+
+  /** A location's DRI (up to and including its `PointingToDeclaration` target) and page
+   *  path, or `None` for any other target (a parameter, a generic parameter). */
+  private def dokkaDriAndPath(location: String): Option[(String, String)] =
+    val sep = location.indexOf(dokkaPathSeparator)
+    if sep >= 0 then
+      val dri = location.substring(0, sep)
+      Option.when(dri.endsWith(pointingToDeclaration))((dri.stripSuffix(pointingToDeclaration), location.substring(sep + 1)))
+    else
+      val at = location.indexOf(pointingToDeclaration)
+      Option.when(at >= 0)((location.substring(0, at), location.substring(at + pointingToDeclaration.length)))
+
+  /**
+   * The symbols in a dokka `package-list` (the GFM / Jekyll markdown formats, e.g. okio-jvm
+   * 3.0.0–3.16.0). Each `$dokka.location:` line maps a declaration's DRI to its page:
+   * `<package>/<Class.Nested>/<callable>/<params>/PointingToDeclaration/` `\u001f` `<path>`,
+   * with the path relative to the jar root. Classes (no callable) and top-level declarations
+   * (no class) become symbols, as in the Java format; members, packages and parameter
+   * targets are skipped. Overloads share a page, so they collapse into one symbol.
+   */
+  def parseDokkaPackageList(contents: String): Set[Content] =
+    contents.linesIterator.filter(_.startsWith(dokkaLocation)).flatMap: line =>
+      dokkaDriAndPath(line.substring(dokkaLocation.length)).flatMap: (dri, path) =>
+        val (pkg, afterPkg)     = splitSlash(dri)
+        val (classes, afterCls) = splitSlash(afterPkg)
+        val (callable, _)       = splitSlash(afterCls)
+        val name =
+          if !classes.isEmpty && callable.isEmpty then Some(classes)
+          else if classes.isEmpty && !callable.isEmpty then Some(callable)
+          else None
+        name.map(n => Content(path, false, if pkg.isEmpty then n else s"$pkg.$n", "", "", ""))
+    .toSet
+
+  /** Dokka's markdown output: a `package-list` per module directory (`okio/package-list`),
+   *  or at the root for a single-module build. A plain javadoc `package-list` has no
+   *  `$dokka.location:` lines, so it yields nothing here and falls through to [[Format.Javadoc]]. */
+  def javadocDokkaFormat(gav: GroupArtifactVersion, handle: JarCache.JarHandle):
+      ZIO[Any, JavadocFormatFailure, Set[Content]] =
+    handle.filterEntryNames(name => name == "package-list" || name.endsWith("/package-list"))
+      .flatMap(lists => ZIO.foreach(lists.toList)(name => handle.readEntryString(name).orElseSucceed("")))
+      .map(_.toSet.flatMap(parseDokkaPackageList))
+      .filterOrFail(_.nonEmpty)(JavadocFormatFailure())
+
   // could be better based on index-all.html
   //
   // Modern javadocs (Java 9+) ship an `element-list` (module-aware). Older,
@@ -282,13 +335,13 @@ object Extractor:
 
   /** A doc jar's symbol-listing format. */
   enum Format derives CanEqual:
-    case Scaladoc, Kotlindoc, Javadoc
+    case Scaladoc, Kotlindoc, Dokka, Javadoc
 
   /**
    * Reading a doc jar's symbols (`javadocContents`), as a [[StateMachine]]: each format is
    * tried in turn, and a jar in none of them falls back to listing its `.html` pages.
    * {{{
-   * Jar ──▶ Detecting(Scaladoc, Kotlindoc, Javadoc) ──▶ Parsed
+   * Jar ──▶ Detecting(Scaladoc, Kotlindoc, Dokka, Javadoc) ──▶ Parsed
    *   ├──▶ Detecting(remaining formats)
    *   └──▶ Listing ──every .html page──▶ Parsed
    * }}}
@@ -305,7 +358,7 @@ object Extractor:
 
     /** Every format still to try: the only way to make a `Detecting`. */
     private def start(jar: Jar): Detecting =
-      Detecting(jar.gav, jar.handle, ::(Format.Scaladoc, List(Format.Kotlindoc, Format.Javadoc)))
+      Detecting(jar.gav, jar.handle, ::(Format.Scaladoc, List(Format.Kotlindoc, Format.Dokka, Format.Javadoc)))
 
     private def detect(detecting: Detecting): ZIO[Any, Nothing, Detecting | Listing | Parsed] =
       parse(detecting.formats.head, detecting.gav, detecting.handle).map(Parsed(_)).catchAll: _ =>
@@ -321,6 +374,7 @@ object Extractor:
       format match
         case Format.Scaladoc  => javadocScalaFormat(gav, handle)
         case Format.Kotlindoc => javadocKotlinFormat(gav, handle)
+        case Format.Dokka     => javadocDokkaFormat(gav, handle)
         case Format.Javadoc   => javadocJavaFormat(gav, handle)
 
     val machine: StateMachine[Any, Nothing, Jar, Parsed] =
@@ -483,6 +537,20 @@ object Extractor:
     simplifyLinks(contentRoot, pagePath, linkBase)
     Option(HtmlToMarkdown.convert(contentRoot.outerHtml()).content())
 
+  private val markdownLink = "\\]\\(([^)\\s]+)\\)".r
+
+  /** A dokka markdown page, with its relative links rewritten to jar paths for
+   *  [[LinkBase.Jar]] (so an agent can pass one back as a `link`); external and
+   *  in-page links are left as they are. */
+  def markdownSymbolContents(contents: String, pagePath: String, linkBase: LinkBase): String =
+    linkBase match
+      case LinkBase.Page => contents
+      case LinkBase.Jar =>
+        markdownLink.replaceAllIn(contents, m =>
+          val target = resolveLink(pagePath, m.group(1).nn).getOrElse(m.group(1).nn)
+          scala.util.matching.Regex.quoteReplacement(s"]($target)").nn
+        )
+
   def javadocSymbolContents(groupArtifactVersion: GroupArtifactVersion, path: String, linkBase: LinkBase):
       ZIO[JavadocCache & Client & MavenCentralRepo, JarError | JavadocFileNotFound | JavadocContentError | EmptyJar, String] =
     defer:
@@ -493,6 +561,7 @@ object Extractor:
       val maybeResult =
         if contents.contains("Generated by javadoc") then javaDocTextSymbolContents(contents, path, linkBase)
         else if contents.contains("<div id=\"content\" class=\"body-medium\"") then scalaDocTextSymbolContents(contents, path, linkBase)
+        else if normalizePath(path).endsWith(".md") then Some(markdownSymbolContents(contents, path, linkBase))
         else Some(contents)
 
       ZIO.fromOption(maybeResult).mapError(_ => JavadocContentError(groupArtifactVersion, path)).run
@@ -557,9 +626,16 @@ object Extractor:
       ZIO[JavadocCache & Client & MavenCentralRepo, JarError | JavadocFileNotFound | JavadocContentError | EmptyJar, String] =
     defer:
       val handle    = javadocJar(groupArtifactVersion).run
-      val indexHtml = readEntryString(handle, groupArtifactVersion, "index.html").run
-      val page      = indexTarget(indexHtml).getOrElse("index.html")
+      val page      = indexPage(handle, groupArtifactVersion).run
       javadocSymbolContents(groupArtifactVersion, page, LinkBase.Jar).run
+
+  /** The jar path of the overview page: `index.html` or the page it stands in for, or
+   *  dokka markdown's `index.md` when there is no `index.html`. */
+  private def indexPage(handle: JarCache.JarHandle, gav: GroupArtifactVersion): IO[JavadocFileNotFound | EmptyJar, String] =
+    readEntryString(handle, gav, "index.html").map(html => indexTarget(html).getOrElse("index.html"))
+      .catchSome:
+        case notFound: JavadocFileNotFound =>
+          handle.hasEntry("index.md").flatMap(hasMd => if hasMd then ZIO.succeed("index.md") else ZIO.fail(notFound))
 
   def sourceFileContents(groupArtifactVersion: GroupArtifactVersion, path: String):
       ZIO[SourcesCache & Client & MavenCentralRepo, JarError | JavadocFileNotFound | EmptyJar, String] =

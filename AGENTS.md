@@ -551,10 +551,15 @@ so keep it free of this app's types. In short:
   Reading any entry of a manifest-only jar fails with `Extractor.EmptyJar`, worded
   "is empty … use list_source_files", never "pass a valid link"; the version page
   renders `VersionPage.EmptyJavadoc`, and `Web.symbolsMarkdown` says so on `/llms`.
-  Sources jars are laid out by source set (`commonMain/`, `jvmMain/`). okio-jvm
-  3.0.0–3.16.0 ship dokka GFM javadoc (`.md` pages, a `$dokka.location:` package-list):
-  the version page lists those pages and serves them as `text/markdown`, but symbols
-  aren't parsed yet: a `@@ failing` test pins that gap; drop the aspect once it's supported.
+  Sources jars are laid out by source set (`commonMain/`, `jvmMain/`).
+- Dokka's markdown (GFM) javadoc (okio-jvm 3.0.0–3.16.0: `.md` pages, no `index.html`) is
+  the `Format.Dokka` detection step: `Extractor.parseDokkaPackageList` reads each module's
+  `package-list`, whose `$dokka.location:` lines are `<pkg>/<Classes>/<callable>/<params>/
+  PointingToDeclaration/`, a `\u001f` (unit separator), then the page path. Classes and
+  top-level declarations become symbols; members don't. `index` falls back to `index.md`,
+  and `.md` pages read through `javadocSymbolContents` get their links rewritten to jar
+  paths (`markdownSymbolContents`). Triple-quoted Scala strings don't process `\u`
+  escapes, so the parser test substitutes the separator in.
 - `MockInference.layer` as fallback when Heroku inference is unavailable
 - `TestAspect.withLiveClock`, `TestAspect.withLiveRandom`, `TestAspect.withLiveSystem` as needed
 - `TestAspect.sequential` for tests with shared state

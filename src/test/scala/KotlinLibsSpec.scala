@@ -36,7 +36,8 @@ import java.time.Duration as JDuration
  * KDoc comments in the sources jars are the only docs. The javadoc side must say so, pointing
  * at the sources tools (never a 5xx, and never "pass a valid link" when no link can work),
  * and the sources side must carry the agent. The Kotlin dokka HTML format (`scripts/pages.json`) is covered by
- * `ExtractorSpec` / `McpSpec` with ktor-io-jvm.
+ * `ExtractorSpec` / `McpSpec` with ktor-io-jvm; dokka's markdown (GFM) format, which
+ * okio-jvm 3.0.0-3.16.0 shipped, is covered here.
  *
  * Versions are pinned, except where a test checks "latest", which compares against
  * `Extractor.latest` rather than a fixed version.
@@ -92,6 +93,9 @@ object KotlinLibsSpec extends ZIOSpecDefault:
   )
 
   private val libs = List(coroutines, coroutinesJvm, splitties, okio)
+
+  /** The last okio-jvm with docs: 3.0.0-3.16.0 publish dokka's markdown (GFM) output, not HTML. */
+  private val okioDokka = gav("com.squareup.okio", "okio-jvm", "3.16.0")
 
   // --- helpers (kept out of `defer`: zio-direct rejects mutable collections inside it) ---
 
@@ -352,32 +356,116 @@ object KotlinLibsSpec extends ZIOSpecDefault:
     suite("browse")(libs.map(browseTests)*),
     suite("MCP")(libs.map(mcpTests)*),
 
-    // okio-jvm 3.0.0-3.16.0 publish dokka GFM javadoc: markdown pages, no index.html.
-    test("browse: a dokka GFM javadoc jar (okio-jvm 3.16.0) lists its markdown pages"):
-      val okio316 = versionPath(okio.copy(gav = gav("com.squareup.okio", "okio-jvm", "3.16.0")))
-      defer:
-        val (version, html) = get(URL(okio316)).run
-        val (page, md)      = get(URL(okio316 / "okio" / "okio" / "-buffer" / "index.md")).run
+    suite("dokka markdown (GFM) javadoc")(
+      test("parseDokkaPackageList keeps classes and top-level declarations, skips members"):
+        // As dokka writes it: a unit separator (<US>) between the DRI and the page path.
+        val contents = Extractor.parseDokkaPackageList(
+          """$dokka.format:gfm-v1
+            |$dokka.linkExtension:md
+            |$dokka.location:okio////PointingToDeclaration/<US>okio/okio/index.md
+            |$dokka.location:okio/Buffer///PointingToDeclaration/<US>okio/okio/-buffer/index.md
+            |$dokka.location:okio/Buffer/clear/#/PointingToDeclaration/<US>okio/okio/-buffer/clear.md
+            |$dokka.location:okio/Buffer.UnsafeCursor///PointingToDeclaration/<US>okio/okio/-buffer/-unsafe-cursor/index.md
+            |$dokka.location:okio//buffer/okio.Sink#/PointingToDeclaration/<US>okio/okio/buffer.md
+            |$dokka.location:okio//buffer/okio.Source#/PointingToDeclaration/<US>okio/okio/buffer.md
+            |$dokka.location:okio/Buffer/write/#kotlin.ByteArray/PointingToCallableParameters(0)/<US>okio/okio/-buffer/write.md
+            |$dokka.location:/RootClass///PointingToDeclaration/root/-root-class/index.md
+            |okio
+            |""".stripMargin.replace("<US>", "\u001f"))
         assertTrue(
-          version.status == Status.Ok,
-          html.contains("okio/okio/-buffer/index.md"),
-          page.status == Status.Ok,
-          page.header(Header.ContentType).exists(_.mediaType.matches(MediaType.text.markdown)),
-          md.contains("# Buffer"),
+          contents.map(c => c.fqn -> c.link) == Set(
+            "okio.Buffer"              -> "okio/okio/-buffer/index.md",
+            "okio.Buffer.UnsafeCursor" -> "okio/okio/-buffer/-unsafe-cursor/index.md",
+            "okio.buffer"              -> "okio/okio/buffer.md",
+            "RootClass"                -> "root/-root-class/index.md",
+          ),
+          // A plain javadoc package-list has no dokka locations.
+          Extractor.parseDokkaPackageList("okio\nokio.internal\n").isEmpty,
         )
-    @@ MavenCentralRetry.aspect,
+      ,
+      test("Extractor: symbols from okio-jvm 3.16.0, each linking to a page in the jar"):
+        defer:
+          val handle   = Extractor.javadocJar(okioDokka).run
+          val contents = Extractor.javadocContents(okioDokka).run
+          val missing  = ZIO.filter(contents.toList)(c => handle.hasEntry(c.link).map(!_)).run
+          val fqns     = contents.map(_.fqn)
+          val hasIndexHtml = handle.hasEntry("index.html").run
+          assertTrue(
+            !hasIndexHtml,
+            contents.exists(c => c.fqn == "okio.Buffer" && c.link == "okio/okio/-buffer/index.md"),
+            fqns.contains("okio.Buffer.UnsafeCursor"),
+            fqns.contains("okio.FileSystem"),
+            fqns.contains("okio.buffer"),
+            !fqns.contains("okio.Buffer.clear"),
+            missing.isEmpty,
+          )
+      @@ MavenCentralRetry.aspect,
 
-    // Known gap. Okio 3.0.0's javadoc jar is real documentation in dokka's GFM (markdown)
-    // format: `okio/package-list` with `$dokka.location:` lines pointing at `.md` pages, and
-    // no `.html` at all. None of the formats `Extractor.Detection` knows match, and the
-    // `.html` fallback finds nothing, so the symbols are lost. `failing` keeps the
-    // expectation visible: when GFM dokka is supported this starts failing, and the
-    // aspect should be dropped.
-    test("known gap: dokka GFM javadoc (okio 3.0.0) lists its symbols"):
-      defer:
-        val contents = Extractor.javadocContents(gav("com.squareup.okio", "okio", "3.0.0")).run
-        assertTrue(contents.exists(_.fqn == "okio.Buffer"))
-    @@ failing,
+      test("Extractor: okio 3.0.0 (the KMP root module) lists its symbols too"):
+        defer:
+          val contents = Extractor.javadocContents(gav("com.squareup.okio", "okio", "3.0.0")).run
+          assertTrue(contents.exists(c => c.fqn == "okio.Buffer" && c.link == "okio/okio/-buffer/index.md"))
+      @@ MavenCentralRetry.aspect,
+
+      test("REST API: index, filtered symbols, a page with jar-path links, and symbol search"):
+        val dokka = okio.copy(gav = okioDokka)
+        defer:
+          val (index, indexBody)     = get(apiUrl("javadoc-index", dokka)).run
+          val (symbols, symbolsBody) = get(apiUrl("list-javadoc-symbols", dokka, "filter" -> "UnsafeCursor")).run
+          val (page, pageBody)       = get(apiUrl("javadoc-symbol", dokka, "link" -> "okio/okio/-buffer/index.md")).run
+          val (found, foundBody)     = get(URL(Path.root / "api" / "symbol-to-artifact", queryParams = QueryParams("query" -> "okio.Buffer.UnsafeCursor"))).run
+          assertTrue(
+            index.status == Status.Ok,
+            indexBody.contains("](okio/okio/index.md)"),
+            symbols.status == Status.Ok,
+            jsonLinks(symbolsBody) == List("okio/okio/-buffer/-unsafe-cursor/index.md"),
+            page.status == Status.Ok,
+            pageBody.contains("# Buffer"),
+            // `../-buffered-source/index.md` in the page, resolved against its jar path.
+            pageBody.contains("](okio/okio/-buffered-source/index.md)"),
+            !pageBody.contains("](../"),
+            found.status == Status.Ok,
+            foundBody.contains("okio-jvm"),
+          )
+      @@ MavenCentralRetry.aspect,
+
+      test("MCP: list_javadoc_symbols feeds get_javadoc_symbol"):
+        val dokka = okio.copy(gav = okioDokka)
+        for
+          port <- Server.install(Web.appWithMiddleware)
+          results <- withMcpClient(port): client =>
+            val symbols = callTool(client, "list_javadoc_symbols", gavArgs(dokka, "filter" -> "okio.Buffer UnsafeCursor"))
+            val link    = "\"link\"\\s*:\\s*\"([^\"]+)\"".r.findFirstMatchIn(resultText(symbols)).map(_.group(1)).getOrElse("")
+            (symbols, link, callTool(client, "get_javadoc_symbol", gavArgs(dokka, "link" -> link)), callTool(client, "get_javadoc_index", gavArgs(dokka)))
+        yield
+          val (symbols, link, page, index) = results
+          assertTrue(
+            !isError(symbols),
+            link == "okio/okio/-buffer/-unsafe-cursor/index.md",
+            !isError(page),
+            resultText(page).contains("UnsafeCursor"),
+            !isError(index),
+            resultText(index).contains("okio"),
+          )
+      @@ MavenCentralRetry.aspect,
+
+      test("browse: the version page lists the markdown pages, served as text/markdown; /llms lists symbols"):
+        val okio316 = versionPath(okio.copy(gav = okioDokka))
+        defer:
+          val (version, html) = get(URL(okio316)).run
+          val (page, md)      = get(URL(okio316 / "okio" / "okio" / "-buffer" / "index.md")).run
+          val (llms, llmsMd)  = get(URL(Path.root / "llms" / "com.squareup.okio" / "okio-jvm" / "3.16.0")).run
+          assertTrue(
+            version.status == Status.Ok,
+            html.contains("okio/okio/-buffer/index.md"),
+            page.status == Status.Ok,
+            page.header(Header.ContentType).exists(_.mediaType.matches(MediaType.text.markdown)),
+            md.contains("# Buffer"),
+            llms.status == Status.Ok,
+            llmsMd.contains("[okio.Buffer](https://www.javadocs.dev/com.squareup.okio/okio-jvm/3.16.0/okio/okio/-buffer/index.md)"),
+          )
+      @@ MavenCentralRetry.aspect,
+    ),
   ).provide(
     Server.defaultWith(_.onAnyOpenPort),
     LoggingClient.layer,
