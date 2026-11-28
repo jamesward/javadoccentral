@@ -57,6 +57,9 @@ This is a **server** project (Heroku). Build plugins: sbt-native-packager
   ```
 
   Tests hit the live Maven Central and need Docker (Postgres Testcontainers).
+  A cloud session may only have Java 21: download a Temurin 25 JDK and set
+  `JAVA_HOME`. If repo1 answers 429 while sbt resolves dependencies, list the GCS
+  mirror in `~/.sbt/repositories` and pass `-Dsbt.override.build.repos=true`.
   In a cloud session the Docker CLI is installed but the daemon isn't running:
   start it with `dockerd &` (as root); Testcontainers then works.
   CI and Heroku builds (`CI` / `STACK` env) additionally enable `-opt`.
@@ -540,6 +543,13 @@ so keep it free of this app's types. In short:
   `new-key` budget (30 per IP per 10 minutes), so `AppSpec`'s shared guard
   (`suiteGuard`) allows 10,000; otherwise retries during an outage would turn
   into 429s. The crawler-budget test builds its own default guard per attempt.
+- `KotlinLibsSpec` covers Kotlin libraries on every surface (Extractor, REST, browse,
+  `/llms`, MCP). Current Kotlin Multiplatform releases (kotlinx-coroutines, okio,
+  splitties) publish no javadoc jar or an empty one (only a manifest), so their docs
+  answer with an empty listing / worded error and the sources tools carry the agent;
+  their sources jars are laid out by source set (`commonMain/`, `jvmMain/`). Older
+  dokka GFM javadoc (okio 3.0.0: `.md` pages, `$dokka.location:` package-list) isn't
+  parsed yet: a `@@ failing` test pins that gap; drop the aspect once it's supported.
 - `MockInference.layer` as fallback when Heroku inference is unavailable
 - `TestAspect.withLiveClock`, `TestAspect.withLiveRandom`, `TestAspect.withLiveSystem` as needed
 - `TestAspect.sequential` for tests with shared state

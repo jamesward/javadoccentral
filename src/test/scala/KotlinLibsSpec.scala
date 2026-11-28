@@ -1,0 +1,363 @@
+import com.jamesward.zio_mavencentral.MavenCentral
+import com.jamesward.zio_mavencentral.MavenCentral.{*, given}
+import com.jamesward.zio_http_guard.guard.Guard
+import io.modelcontextprotocol.client.McpClient
+import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTransport
+import io.modelcontextprotocol.spec.McpSchema as JMcpSchema
+import zio.*
+import zio.direct.*
+import zio.http.*
+import zio.json.*
+import zio.json.ast.Json
+import zio.test.*
+import zio.test.Assertion.failsWithA
+import zio.test.TestAspect.*
+
+import java.time.Duration as JDuration
+
+/**
+ * Kotlin libraries across every javadocs.dev surface: `Extractor`, the REST API, the browse
+ * pages, `/llms` and the MCP tools.
+ *
+ * Kotlin Multiplatform libraries publish differently from Java and Scala ones, and these
+ * three show the shapes seen on Maven Central (checked Nov 2026):
+ *
+ *  - **kotlinx.coroutines** (`kotlinx-coroutines-core`): the KMP root module publishes no
+ *    javadoc jar at all (404), and the `-jvm` module an empty one (just a manifest). Their
+ *    sources jars are laid out by source set (`commonMain/`, `concurrentMain/`, `jvmMain/`),
+ *    not by package.
+ *  - **Splitties App Context** (`splitties-appctx`): an Android library whose javadoc jar is
+ *    empty and whose sources sit under `androidMain/splitties/init/`.
+ *  - **Okio** (`okio-jvm`): an empty javadoc jar, sources under `jvmMain/okio/`, and files big
+ *    enough (`Buffer.kt`, ~22 KB) that agents need `grep` / line ranges.
+ *
+ * So for these libraries the javadoc side must answer cleanly (an empty listing, or a worded
+ * "no javadoc jar" pointing at the sources tools, never a 5xx) and the sources side must
+ * carry the agent. The Kotlin dokka HTML format (`scripts/pages.json`) is covered by
+ * `ExtractorSpec` / `McpSpec` with ktor-io-jvm.
+ *
+ * Versions are pinned, except where a test checks "latest", which compares against
+ * `Extractor.latest` rather than a fixed version.
+ */
+object KotlinLibsSpec extends ZIOSpecDefault:
+
+  /** What a library's javadoc jar looks like on Maven Central. */
+  private enum JavadocJar derives CanEqual:
+    /** No `-javadoc.jar` is published (Maven Central answers 404). */
+    case Missing
+    /** A `-javadoc.jar` holding nothing but `META-INF/MANIFEST.MF`. */
+    case Empty
+
+  /** A Kotlin library under test.
+   *  @param sourceFile a `.kt` file in its sources jar
+   *  @param declaration text that file must contain (a public declaration), used as a `grep` */
+  private case class Lib(label: String, gav: GroupArtifactVersion, javadoc: JavadocJar, sourceFile: String, declaration: String, sourceRoot: String)
+
+  private val coroutines = Lib(
+    "kotlinx.coroutines (KMP root)",
+    gav("org.jetbrains.kotlinx", "kotlinx-coroutines-core", "1.11.0"),
+    JavadocJar.Missing,
+    "commonMain/Builders.common.kt",
+    "public fun CoroutineScope.launch(",
+    "commonMain/",
+  )
+
+  private val coroutinesJvm = Lib(
+    "kotlinx.coroutines (JVM)",
+    gav("org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm", "1.11.0"),
+    JavadocJar.Empty,
+    "jvmMain/Dispatchers.kt",
+    "public actual object Dispatchers",
+    "jvmMain/",
+  )
+
+  private val splitties = Lib(
+    "Splitties appctx",
+    gav("com.louiscad.splitties", "splitties-appctx", "3.0.0"),
+    JavadocJar.Empty,
+    "androidMain/splitties/init/AppCtx.kt",
+    "val appCtx: Context",
+    "androidMain/",
+  )
+
+  private val okio = Lib(
+    "Okio (JVM)",
+    gav("com.squareup.okio", "okio-jvm", "3.18.2"),
+    JavadocJar.Empty,
+    "jvmMain/okio/Buffer.kt",
+    "actual class Buffer",
+    "jvmMain/",
+  )
+
+  private val libs = List(coroutines, coroutinesJvm, splitties, okio)
+
+  // --- helpers (kept out of `defer`: zio-direct rejects mutable collections inside it) ---
+
+  private val ff = Header.Custom("X-Forwarded-For", "192.168.1.101")
+
+  private def get(url: URL): ZIO[Guard & MavenCache & Extractor.JavadocCache & Extractor.SourcesCache & Extractor.LatestCache & Client & MavenCentralRepo & SymbolIndex & SymbolSearch.HerokuInference & SymbolSearch.SymbolSearchGuard & Scope, Nothing, (Response, String)] =
+    Web.appWithMiddleware.runZIO(Request.get(url).addHeader(ff)).flatMap: response =>
+      response.body.asString.orDie.map(response -> _)
+
+  private def apiUrl(endpoint: String, lib: Lib, extra: (String, String)*): URL =
+    URL(Path.root / "api" / endpoint, queryParams = QueryParams(
+      "groupId" -> lib.gav.groupId.toString, ("artifactId" -> lib.gav.artifactId.toString) +: ("version" -> lib.gav.version.toString) +: extra*
+    ))
+
+  private def versionPath(lib: Lib): Path =
+    Path.root / lib.gav.groupId.toString / lib.gav.artifactId.toString / lib.gav.version.toString
+
+  private def jsonLinks(body: String): List[String] =
+    body.fromJson[List[Json.Obj]].toOption.toList.flatten.flatMap(_.get("link").flatMap(_.asString))
+
+  private def isNumberedLine(line: String): Boolean =
+    "^\\d+: ".r.findFirstIn(line).isDefined
+
+  private def numberedLines(text: String): List[String] =
+    text.linesIterator.filter(isNumberedLine).toList
+
+  private def hasPackage(text: String): Boolean =
+    text.linesIterator.exists(_.startsWith("package "))
+
+  /** Every file in the sources jar is Kotlin source or jar metadata (a JVM module also
+   *  ships its `module-info.java`, e.g. `jvmMain/module-info.java` in coroutines). */
+  private def onlyKotlin(paths: Set[String]): Boolean =
+    paths.forall(path => path.endsWith(".kt") || path.endsWith("/module-info.java") || path.startsWith("META-INF/"))
+
+  /**
+   * The suite's guard, with a big `new-key` budget: every request for an uncached GAV costs
+   * one, and `MavenCentralRetry` retries during an outage would otherwise run it out (see
+   * `AppSpec.suiteGuard`).
+   */
+  private val suiteGuard: ZLayer[Extractor.JavadocCache, Config.Error, Guard] =
+    ZLayer.scopedEnvironment:
+      ZIO.withConfigProvider(ConfigProvider.fromMap(Map("GUARD_NEW_KEYS_PER_CLIENT" -> "10000")).orElse(ConfigProvider.defaultProvider)):
+        JavadocsGuard.layer.build
+
+  // --- MCP client (same transport as McpSpec) ---
+
+  private def withMcpClient[A](port: Int)(f: io.modelcontextprotocol.client.McpSyncClient => A): Task[A] =
+    ZIO.attemptBlocking:
+      val transport = HttpClientStreamableHttpTransport.builder(s"http://localhost:$port").endpoint("/mcp").build()
+      val client = McpClient.sync(transport)
+        .requestTimeout(JDuration.ofSeconds(30))
+        .clientInfo(JMcpSchema.Implementation.builder("javadoccentral-kotlin-spec", "1.0.0").build())
+        .build()
+      try
+        client.initialize()
+        f(client)
+      finally
+        client.close()
+
+  private def gavArgs(lib: Lib, extra: (String, Object)*): java.util.Map[String, Object] =
+    val map = java.util.HashMap[String, Object]()
+    map.put("groupId", lib.gav.groupId.toString)
+    map.put("artifactId", lib.gav.artifactId.toString)
+    map.put("version", lib.gav.version.toString)
+    extra.foreach((k, v) => map.put(k, v))
+    map
+
+  private def callTool(client: io.modelcontextprotocol.client.McpSyncClient, name: String, args: java.util.Map[String, Object]): JMcpSchema.CallToolResult =
+    client.callTool(JMcpSchema.CallToolRequest(name, args, null))
+
+  private def resultText(result: JMcpSchema.CallToolResult): String =
+    result.content().get(0).asInstanceOf[JMcpSchema.TextContent].text()
+
+  private def isError(result: JMcpSchema.CallToolResult): Boolean =
+    result.isError != null && result.isError
+
+  private val emptyResult = "\"result\"\\s*:\\s*\\[\\s*\\]".r
+
+  // --- tests ---
+
+  private def extractorTests(lib: Lib) =
+    suite(s"Extractor - ${lib.label}")(
+      test("javadoc symbols: none to list"):
+        lib.javadoc match
+          case JavadocJar.Missing =>
+            assertZIO(Extractor.javadocContents(lib.gav).exit)(failsWithA[NotFoundError])
+          case JavadocJar.Empty =>
+            defer:
+              val handle   = Extractor.javadocJar(lib.gav).run
+              val html     = handle.filterEntryNames(_.endsWith(".html")).run
+              val contents = Extractor.javadocContents(lib.gav).run
+              assertTrue(html.isEmpty, contents.isEmpty)
+      @@ MavenCentralRetry.aspect,
+
+      test("javadoc index: a typed error, not a defect"):
+        lib.javadoc match
+          case JavadocJar.Missing =>
+            assertZIO(Extractor.index(lib.gav).exit)(failsWithA[NotFoundError])
+          case JavadocJar.Empty =>
+            assertZIO(Extractor.index(lib.gav).exit)(failsWithA[Extractor.JavadocFileNotFound])
+      @@ MavenCentralRetry.aspect,
+
+      test("sources: Kotlin files laid out by source set, with sizes"):
+        defer:
+          val files = Extractor.sourceContents(lib.gav).run
+          val paths = files.map(_.link)
+          assertTrue(
+            files.exists(f => f.link == lib.sourceFile && f.sizeBytes.exists(_ > 0)),
+            paths.exists(_.startsWith(lib.sourceRoot)),
+            paths.exists(_.endsWith(".kt")),
+            onlyKotlin(paths),
+          )
+      @@ MavenCentralRetry.aspect,
+
+      test("sources: a file reads back and grep finds its declaration"):
+        defer:
+          val text     = Extractor.sourceFileContents(lib.gav, lib.sourceFile).run
+          val selected = Extractor.selectLines(lib.sourceFile, text, None, None, Some(java.util.regex.Pattern.quote(lib.declaration).nn))
+          val lines    = selected.toOption.map(numberedLines).getOrElse(Nil)
+          assertTrue(
+            text.contains(lib.declaration),
+            hasPackage(text),
+            lines.nonEmpty,
+            lines.forall(_.contains(lib.declaration)),
+          )
+      @@ MavenCentralRetry.aspect,
+    )
+
+  private def restApiTests(lib: Lib) =
+    test(s"REST API - ${lib.label}"):
+      defer:
+        val expectedLatest = Extractor.latest(lib.gav.noVersion).run
+        val (latest, latestBody) = get(URL(Path.root / "api" / "latest-version", queryParams = QueryParams(
+          "groupId" -> lib.gav.groupId.toString, "artifactId" -> lib.gav.artifactId.toString,
+        ))).run
+        val (symbols, symbolsBody) = get(apiUrl("list-javadoc-symbols", lib)).run
+        val (index, indexBody)     = get(apiUrl("javadoc-index", lib)).run
+        val (files, filesBody)     = get(apiUrl("list-source-files", lib)).run
+        val (source, sourceBody)   = get(apiUrl("source-file", lib, "link" -> lib.sourceFile)).run
+        val (grep, grepBody)       = get(apiUrl("source-file", lib, "link" -> lib.sourceFile, "grep" -> lib.declaration)).run
+        val (range, rangeBody)     = get(apiUrl("source-file", lib, "link" -> lib.sourceFile, "startLine" -> "1", "endLine" -> "5")).run
+
+        val javadocAnswered = lib.javadoc match
+          // The listing says there is no javadoc jar and points at the sources tools.
+          case JavadocJar.Missing =>
+            symbols.status == Status.NotFound && symbolsBody.contains("list_source_files") &&
+              index.status == Status.NotFound && indexBody.contains("list_source_files")
+          // An empty listing is an answer (the tool description tells agents to fall back
+          // to list_source_files); the index page doesn't exist.
+          case JavadocJar.Empty =>
+            symbols.status == Status.Ok && symbolsBody.fromJson[List[Json]].toOption.exists(_.isEmpty) &&
+              index.status == Status.NotFound && indexBody.contains("index.html")
+
+        assertTrue(
+          latest.status == Status.Ok,
+          latestBody == s"\"$expectedLatest\"",
+          javadocAnswered,
+          files.status == Status.Ok,
+          jsonLinks(filesBody).contains(lib.sourceFile),
+          source.status == Status.Ok,
+          sourceBody.contains(lib.declaration),
+          grep.status == Status.Ok,
+          grepBody.contains(lib.declaration),
+          numberedLines(grepBody.fromJson[String].getOrElse(grepBody)).nonEmpty,
+          range.status == Status.Ok,
+          rangeBody.contains("Lines 1-5 of"),
+        )
+    @@ MavenCentralRetry.aspect
+
+  private def browseTests(lib: Lib) =
+    test(s"browse pages - ${lib.label}"):
+      defer:
+        val expectedLatest = Extractor.latest(lib.gav.noVersion).run
+        val (latest, _)        = get(URL(Path.root / lib.gav.groupId.toString / lib.gav.artifactId.toString / "latest")).run
+        val (artifact, _)      = get(URL(Path.root / lib.gav.groupId.toString / lib.gav.artifactId.toString)).run
+        val (version, html)    = get(URL(versionPath(lib))).run
+        val (llms, llmsBody)   = get(URL(Path.root / "llms" / lib.gav.groupId.toString / lib.gav.artifactId.toString / lib.gav.version.toString)).run
+        val (indexHtml, _)     = get(URL(versionPath(lib) / "index.html")).run
+
+        val versionAnswered = lib.javadoc match
+          // No javadoc jar: the "no javadoc" page, listing the versions that exist.
+          case JavadocJar.Missing => version.status == Status.NotFound && html.contains(lib.gav.version.toString)
+          // An empty jar has no index.html, so the page lists its (zero) HTML files.
+          case JavadocJar.Empty   => version.status == Status.Ok && html.contains("does not contain an index.html")
+
+        val indexAnswered = lib.javadoc match
+          // No javadoc jar: back to the version page, which explains.
+          case JavadocJar.Missing =>
+            indexHtml.status.isRedirection && indexHtml.headers.get(Header.Location).exists(_.url.path == versionPath(lib))
+          case JavadocJar.Empty => indexHtml.status == Status.NotFound
+
+        val llmsAnswered = lib.javadoc match
+          case JavadocJar.Missing => llms.status == Status.NotFound
+          case JavadocJar.Empty   => llms.status == Status.Ok && llmsBody.contains(s"# ${lib.gav.groupId}:${lib.gav.artifactId} ${lib.gav.version}")
+
+        assertTrue(
+          latest.status.isRedirection,
+          latest.headers.get(Header.Location).exists(_.url.path == Path.root / lib.gav.groupId.toString / lib.gav.artifactId.toString / expectedLatest.toString),
+          artifact.status.isSuccess || artifact.status.isRedirection,
+          versionAnswered,
+          llmsAnswered,
+          indexAnswered,
+        )
+    @@ MavenCentralRetry.aspect
+
+  private def mcpTests(lib: Lib) =
+    test(s"MCP tools - ${lib.label}"):
+      for
+        port <- Server.install(Web.appWithMiddleware)
+        results <- withMcpClient(port): client =>
+          (
+            callTool(client, "get_latest_version", java.util.Map.of[String, Object]("groupId", lib.gav.groupId.toString, "artifactId", lib.gav.artifactId.toString)),
+            callTool(client, "list_javadoc_symbols", gavArgs(lib)),
+            callTool(client, "get_javadoc_index", gavArgs(lib)),
+            callTool(client, "list_source_files", gavArgs(lib)),
+            callTool(client, "get_source_file", gavArgs(lib, "link" -> lib.sourceFile, "grep" -> lib.declaration)),
+          )
+        expectedLatest <- Extractor.latest(lib.gav.noVersion)
+      yield
+        val (latest, symbols, index, files, source) = results
+        val javadocAnswered = lib.javadoc match
+          case JavadocJar.Missing => isError(symbols) && resultText(symbols).contains("list_source_files")
+          case JavadocJar.Empty   => !isError(symbols) && emptyResult.findFirstIn(resultText(symbols)).isDefined
+        assertTrue(
+          !isError(latest),
+          resultText(latest).contains(expectedLatest.toString),
+          javadocAnswered,
+          isError(index),
+          // A worded error, not zio-http-mcp's generic defect message.
+          resultText(index).contains(lib.gav.artifactId.toString),
+          !isError(files),
+          resultText(files).contains(lib.sourceFile),
+          files.structuredContent() != null,
+          !isError(source),
+          resultText(source).contains(lib.declaration),
+          numberedLines(resultText(source)).nonEmpty,
+        )
+    @@ MavenCentralRetry.aspect
+
+  def spec = suite("Kotlin libraries")(
+    suite("Extractor")(libs.map(extractorTests)*),
+    suite("REST API")(libs.map(restApiTests)*),
+    suite("browse")(libs.map(browseTests)*),
+    suite("MCP")(libs.map(mcpTests)*),
+
+    // Known gap. Okio 3.0.0's javadoc jar is real documentation in dokka's GFM (markdown)
+    // format: `okio/package-list` with `$dokka.location:` lines pointing at `.md` pages, and
+    // no `.html` at all. None of the formats `Extractor.Detection` knows match, and the
+    // `.html` fallback finds nothing, so the symbols are lost. `failing` keeps the
+    // expectation visible: when GFM dokka is supported this starts failing, and the
+    // aspect should be dropped.
+    test("known gap: dokka GFM javadoc (okio 3.0.0) lists its symbols"):
+      defer:
+        val contents = Extractor.javadocContents(gav("com.squareup.okio", "okio", "3.0.0")).run
+        assertTrue(contents.exists(_.fqn == "okio.Buffer"))
+    @@ failing,
+  ).provide(
+    Server.defaultWith(_.onAnyOpenPort),
+    LoggingClient.layer,
+    MavenCentral.MavenCentralRepo.live,
+    App.latestCacheLayer,
+    App.javadocCacheLayer,
+    App.sourcesCacheLayer,
+    PostgresContainer.freshDatabase,
+    SymbolIndex.layer,
+    MavenCache.layer,
+    SymbolSearch.herokuInferenceLayer.orElse(MockInference.layer),
+    suiteGuard,
+    App.symbolSearchGuardLayer,
+    Scope.default,
+  ) @@ withLiveClock @@ withLiveRandom @@ withLiveSystem @@ timeout(5.minutes) @@ sequential
