@@ -45,7 +45,7 @@ object SourceDocsStore:
 
   /**
    * The version's declarations, from Postgres or by parsing its sources jar; `None` when it
-   * has no sources jar. An empty list: the sources hold no Java or Scala.
+   * has no sources jar. An empty list: the sources hold no Java, Scala or Kotlin.
    */
   def parsed(gav: GroupArtifactVersion): ZIO[Env, Extractor.JarError, Option[List[Summary]]] =
     summaries(gav).flatMap:
@@ -85,7 +85,7 @@ object SourceDocsStore:
               _                    <- save(gav, declarations)
             yield Some(declarations.map(summary))
 
-  /** The Java and Scala files of the version's sources jar; `None` if it has none. */
+  /** The Java, Scala and Kotlin files of the version's sources jar; `None` if it has none. */
   private def sources(gav: GroupArtifactVersion): ZIO[Env, Extractor.JarError, Option[List[(String, String)]]] =
     ZIO.serviceWithZIO[Extractor.SourcesCache](_.get(gav)).foldZIO(
       {

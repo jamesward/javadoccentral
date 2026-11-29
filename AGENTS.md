@@ -537,11 +537,13 @@ so keep it free of this app's types. In short:
   `/llms`, MCP). Current Kotlin Multiplatform releases (kotlinx-coroutines, okio,
   splitties) publish no javadoc jar or an empty one (only a manifest), and neither
   their POMs nor their Gradle `.module` files point at docs anywhere else (only
-  `documentation`/`sources` variants), so the KDoc in the sources jar is all there is.
-  Reading any entry of a manifest-only jar fails with `Extractor.EmptyJar`, worded
-  "is empty … use list_source_files", never "pass a valid link"; the version page
-  renders `VersionPage.EmptyJavadoc`, and `Web.symbolsMarkdown` says so on `/llms`.
-  Sources jars are laid out by source set (`commonMain/`, `jvmMain/`).
+  `documentation`/`sources` variants), so the KDoc in the sources jar is all there is,
+  and `KotlinSource` reads it: every docs surface serves those declarations (each
+  library in the spec has one `Expected` declaration checked end to end). Reading a
+  raw entry of a manifest-only jar still fails with `Extractor.EmptyJar`, worded
+  "is empty … use list_source_files", never "pass a valid link"; `VersionPage.EmptyJavadoc`
+  and `Web.symbolsMarkdown`'s empty note remain for jars whose sources hold nothing
+  readable. Sources jars are laid out by source set (`commonMain/`, `jvmMain/`).
 - Dokka's markdown (GFM) javadoc (okio-jvm 3.0.0–3.16.0: `.md` pages, no `index.html`) is
   the `Format.Dokka` detection step: `Extractor.parseDokkaPackageList` reads each module's
   `package-list`, whose `$dokka.location:` lines are `<pkg>/<Classes>/<callable>/<params>/
@@ -663,25 +665,39 @@ so keep it free of this app's types. In short:
 ### Docs read from sources jars
 
 When a version publishes no javadoc jar, or one that lists no symbols (log4j-api
-3.0.0-beta2, quarkus-core 4.0.1, circe-core_3 0.15.0-M1), its Java and Scala API
-is read from the sources jar instead:
+3.0.0-beta2, quarkus-core 4.0.1, circe-core_3 0.15.0-M1, kotlinx-coroutines,
+okio, splitties), its Java, Scala and Kotlin API is read from the sources jar instead:
 
 - `SourceDocs` (pure): JavaParser for `.java`, scalameta for `.scala` (Scala 3, then
   2.13, then 2.12 dialects). **Parsers only**, no symbol solver, compiler or
   evaluation, so a hostile jar can only cost parse time; limits on file size,
   declarations and members bound that, and a `StackOverflowError` skips the file.
   It yields public/protected types (and Scala top-level definitions) with their
-  signature, doc comment rendered as markdown, and public members. Kotlin isn't
-  read yet. Bump `SourceDocs.parserVersion` when the output changes: stored rows
-  from an older parser are parsed again.
+  signature, doc comment rendered as markdown, and public members. Bump
+  `SourceDocs.parserVersion` when the output changes: stored rows from an older
+  parser are parsed again (2 added Kotlin).
+- `KotlinSource`: `kotlin-compiler-embeddable`'s PSI parser (as ktfmt / ktlint use
+  it), parse-only. The environment is built once and kept (~0.5 s, ~10 MB heap,
+  ~3,500 classes; Nov 2026 spike: 148 MB RSS for a whole JVM parsing coroutines'
+  163 files in 0.4 s), and `createFile` is serialized. Its extension storage is
+  set empty, which Kotlin 2.4 requires and which also means no compiler plugin
+  loads. Classes, interfaces, objects (an unnamed companion is `Companion`), enums,
+  top-level functions/properties/type aliases; `private`/`internal` and KDoc
+  `@suppress` are skipped. KDoc is markdown already: `renderKdoc` turns `[Symbol]`
+  links into code and `@tags` into sections. A multiplatform jar repeats
+  declarations (`expect` in `commonMain`, `actual`s per platform): `parseAll` keeps
+  the first documented copy. The environment API isn't stable (2.4 broke the
+  setup), so keep the compiler pinned. Dokka was measured as the alternative (much
+  better rendering, but 20 s and 554 MB RSS for coroutines' `commonMain`, and it
+  fetches external links by default): only viable in a separate worker process.
 - `SourceDocsStore`: Postgres (`V3__source_docs.sql`: `source_docs` per version,
   `source_doc` per declaration, members as jsonb, inserted with one
   `jsonb_to_recordset`), so a version is parsed once (`SourceDocsFallbackSpec`
   counts "Sources parsed" logs). One parse at a time (a semaphore: a big jar takes
   seconds and ~100MB of transient heap), on a daemon shared by concurrent requests;
   a request waits `Extractor.missWait` and then gets `JarBusy` (503, retry). Pruned
-  daily after 30 days unread. A version with no Java/Scala is stored with 0
-  declarations, so Kotlin-only jars aren't re-read. Coordinates holding NUL skip
+  daily after 30 days unread. A version with no Java, Scala or Kotlin is stored
+  with 0 declarations, so it isn't re-read. Coordinates holding NUL skip
   the database, as in `MavenCache` (`MalformedCoordinatesSpec` caught the WARN).
 - `ApiDocs` (a `StateMachine`): javadoc symbols if any, else the sources. MCP, REST,
   `/llms` and the symbol index call `ApiDocs.contents` / `.page` / `.index`, not

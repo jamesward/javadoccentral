@@ -98,6 +98,8 @@ libraryDependencies ++= Seq(
   // Source-derived docs when a library publishes no (or an empty) javadoc jar
   // (`SourceDocs`). Parsers only: neither compiles, resolves or runs the code.
   "com.github.javaparser" % "javaparser-core" % "3.28.2",
+  // Kotlin: the compiler's own parser (PSI), parse-only (`KotlinSource`).
+  "org.jetbrains.kotlin" % "kotlin-compiler-embeddable" % "2.4.21",
   // Renders their stored markdown on the browse pages (`SourceDocsPages`), HTML escaped.
   "org.commonmark" % "commonmark" % "0.33.0",
   "org.scalameta" %% "scalameta" % "4.17.4",

@@ -139,6 +139,95 @@ object SourceDocsSpec extends ZIOSpecDefault:
       |}
       |""".stripMargin
 
+  private val kotlinSource =
+    """@file:JvmName("Widgets")
+      |package com.example.kt
+      |
+      |import kotlin.coroutines.CoroutineContext
+      |
+      |/**
+      | * A widget. See [Gadget] and [the site](https://example.com).
+      | *
+      | * @param T the payload type
+      | * @property name the widget's name
+      | * @constructor makes one
+      | */
+      |public data class Widget<T : Any>(val name: String, private val secret: Int = 0) : Comparable<Widget<T>> {
+      |    /** Renders it. */
+      |    fun render(indent: Int = 2): String = name
+      |
+      |    private fun hidden() = Unit
+      |    internal val internalOnly = 1
+      |
+      |    /** The count. */
+      |    var count: Int = 0
+      |        private set
+      |
+      |    val lazyName: String by lazy { name }
+      |
+      |    /** Secondary. */
+      |    constructor(other: Widget<T>) : this(other.name)
+      |
+      |    override fun compareTo(other: Widget<T>): Int = 0
+      |
+      |    companion object {
+      |        /** Makes the default. */
+      |        fun default(): Widget<String> = Widget("x")
+      |    }
+      |}
+      |
+      |/** Something with a name. */
+      |sealed interface Named {
+      |    val name: String
+      |    /** Nested. */
+      |    class Impl(override val name: String) : Named
+      |}
+      |
+      |/** The modes. */
+      |enum class Mode { /** Strict. */ STRICT, LENIENT }
+      |
+      |/** A registry. */
+      |object Registry
+      |
+      |/**
+      | * Launches it.
+      | *
+      | * @receiver the scope
+      | * @return the job
+      | */
+      |fun Named.launch(context: CoroutineContext, block: suspend () -> Unit): Long = 0L
+      |
+      |/** The answer. */
+      |const val ANSWER: Int = 42
+      |
+      |/** Pairs of things. */
+      |typealias Pairs<A> = List<Pair<A, A>>
+      |
+      |internal class Hidden
+      |private fun alsoHidden() = Unit
+      |
+      |/** @suppress */
+      |class Suppressed
+      |""".stripMargin
+
+  private val kotlinExpect =
+    """package com.example.kt
+      |
+      |/** The platform clock, documented once. */
+      |expect class Clock() {
+      |    /** Now. */
+      |    fun now(): Long
+      |}
+      |""".stripMargin
+
+  private val kotlinActual =
+    """package com.example.kt
+      |
+      |actual class Clock actual constructor() {
+      |    actual fun now(): Long = System.currentTimeMillis()
+      |}
+      |""".stripMargin
+
   private def find(decls: List[Declaration], fqn: String): Option[Declaration] = decls.find(_.fqn == fqn)
   private def member(decl: Option[Declaration], name: String): Option[Member] = decl.flatMap(_.members.find(_.name == name))
 
@@ -230,10 +319,50 @@ object SourceDocsSpec extends ZIOSpecDefault:
         page.contains("class Evil&lt;img src=x onerror=alert(1)&gt;"),
       )
     ,
-    test("files that aren't Java or Scala, or don't parse, give nothing"):
+    test("Kotlin: classes, objects, enums, top-level functions and type aliases, with KDoc"):
+      val decls  = SourceDocs.parse("commonMain/com/example/kt/Widget.kt", kotlinSource)
+      val widget = find(decls, "com.example.kt.Widget")
+      val names  = widget.toList.flatMap(_.members.map(_.name))
+      assertTrue(
+        decls.map(_.fqn).toSet == Set(
+          "com.example.kt.Widget", "com.example.kt.Widget.Companion", "com.example.kt.Named", "com.example.kt.Named.Impl",
+          "com.example.kt.Mode", "com.example.kt.Registry", "com.example.kt.launch", "com.example.kt.ANSWER", "com.example.kt.Pairs",
+        ),
+        widget.exists(w => w.kind == Kind.Class && w.line == 13),
+        widget.exists(_.signature == "public data class Widget<T : Any>(val name: String, private val secret: Int = 0) : Comparable<Widget<T>>"),
+        widget.flatMap(_.doc).exists(d => d.startsWith("A widget. See `Gadget` and [the site](https://example.com).") &&
+          d.contains("**Properties**\n- `name` the widget's name") && d.contains("**Constructor**\n- makes one")),
+        names == List("render", "count", "lazyName", "Widget", "compareTo"),
+        member(widget, "render").exists(m => m.kind == Kind.Fun && m.signature == "fun render(indent: Int = 2): String" && m.doc.contains("Renders it.")),
+        member(widget, "count").exists(m => m.kind == Kind.Var && m.signature == "var count: Int"),
+        member(widget, "lazyName").exists(_.signature == "val lazyName: String"),
+        member(widget, "Widget").exists(m => m.kind == Kind.Constructor && m.signature == "constructor(other: Widget<T>) : this(other.name)"),
+        member(find(decls, "com.example.kt.Widget.Companion"), "default").flatMap(_.doc).contains("Makes the default."),
+        find(decls, "com.example.kt.Named").exists(n => n.kind == Kind.Interface && n.signature == "sealed interface Named"),
+        find(decls, "com.example.kt.Mode").exists(m => m.kind == Kind.Enum && m.members.map(_.name) == List("STRICT", "LENIENT")),
+        member(find(decls, "com.example.kt.Mode"), "STRICT").flatMap(_.doc).contains("Strict."),
+        find(decls, "com.example.kt.Registry").exists(_.kind == Kind.Object),
+        find(decls, "com.example.kt.launch").exists(l => l.kind == Kind.Fun &&
+          l.signature == "fun Named.launch(context: CoroutineContext, block: suspend () -> Unit): Long" &&
+          l.doc.exists(d => d.contains("**Receiver**\n- the scope") && d.contains("**Returns**\n- the job"))),
+        find(decls, "com.example.kt.ANSWER").exists(a => a.kind == Kind.Val && a.signature == "const val ANSWER: Int"),
+        find(decls, "com.example.kt.Pairs").exists(p => p.kind == Kind.Type && p.signature == "typealias Pairs<A> = List<Pair<A, A>>"),
+      )
+    ,
+    test("Kotlin multiplatform: the documented expect wins over its undocumented actual"):
+      val decls = SourceDocs.parseAll(List("jvmMain/com/example/kt/Clock.kt" -> kotlinActual, "commonMain/com/example/kt/Clock.kt" -> kotlinExpect))
+      val clock = find(decls, "com.example.kt.Clock")
+      assertTrue(
+        decls.count(_.fqn == "com.example.kt.Clock") == 1,
+        clock.exists(_.path == "commonMain/com/example/kt/Clock.kt"),
+        clock.flatMap(_.doc).contains("The platform clock, documented once."),
+        member(clock, "now").flatMap(_.doc).contains("Now."),
+      )
+    ,
+    test("files that aren't Java, Scala or Kotlin, or don't parse, give nothing"):
       assertTrue(
         SourceDocs.parse("module-info.java", "module foo {}").isEmpty,
-        SourceDocs.parse("Foo.kt", "class Foo").isEmpty,
+        SourceDocs.parse("build.gradle.kts", "plugins { }").isEmpty,
         SourceDocs.parse("Broken.java", "public class {{{").isEmpty,
         SourceDocs.parse("Broken.scala", "class ((((").isEmpty,
       )

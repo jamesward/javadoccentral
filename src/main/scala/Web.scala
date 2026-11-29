@@ -189,7 +189,7 @@ object Web:
     private case class NoPages(gav: MavenCentral.GroupArtifactVersion)
     /** The version or its javadoc jar doesn't exist. */
     private case class NoJavadoc(gav: MavenCentral.GroupArtifactVersion)
-    /** No javadoc jar, and no Java or Scala sources to read instead. */
+    /** No javadoc jar, and no Java, Scala or Kotlin sources to read instead. */
     private case class NoSources(gav: MavenCentral.GroupArtifactVersion)
 
     case class IndexPage private[VersionPage] (gav: MavenCentral.GroupArtifactVersion)

@@ -196,7 +196,7 @@ object MCP:
       "top-level packages, modules, and (for Scaladoc) often a curated " +
       "overview. Use this before drilling into specific symbols. When the " +
       "version publishes no usable javadoc jar, the index lists the Java and " +
-      "Scala declarations read from its sources jar instead. " +
+      "Scala and Kotlin declarations read from its sources jar instead. " +
       "Works against the live Maven Central catalog — you do not need to " +
       "download the javadoc jar."
 
@@ -213,7 +213,7 @@ object MCP:
       "`filter` (e.g. a class name) to get only the matching entries: large " +
       "libraries list hundreds of symbols, so filtering saves a lot of " +
       "context when you are looking for one type. When a version publishes " +
-      "no javadoc jar or an empty one, the Java and Scala types are read from " +
+      "no javadoc jar or an empty one, the Java, Scala and Kotlin types are read from " +
       "its sources jar instead (their `link`s start with `source-docs/`), so " +
       "this still works. Only if this returns NotFoundError or an empty list " +
       "(e.g. a Kotlin-only library without javadoc), fall back to " +

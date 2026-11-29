@@ -32,9 +32,9 @@ import java.time.Duration as JDuration
  *
  * Neither their POMs nor their Gradle `.module` metadata point anywhere else for docs (the
  * `.module` files only declare `documentation`/`sources` variants), so on Maven Central the
- * KDoc comments in the sources jars are the only docs. The javadoc side must say so, pointing
- * at the sources tools (never a 5xx, and never "pass a valid link" when no link can work),
- * and the sources side must carry the agent. The Kotlin dokka HTML format (`scripts/pages.json`) is covered by
+ * KDoc comments in the sources jars are the only docs. The raw javadoc reads say the jar is
+ * missing or empty (never a 5xx, never "pass a valid link"), and every docs surface (MCP,
+ * REST, browse, `/llms`) serves the declarations `KotlinSource` reads from the sources. The Kotlin dokka HTML format (`scripts/pages.json`) is covered by
  * `ExtractorSpec` / `McpSpec` with ktor-io-jvm; dokka's markdown (GFM) format, which
  * okio-jvm 3.0.0-3.16.0 shipped, is covered here.
  *
@@ -53,7 +53,11 @@ object KotlinLibsSpec extends ZIOSpecDefault:
   /** A Kotlin library under test.
    *  @param sourceFile a `.kt` file in its sources jar
    *  @param declaration text that file must contain (a public declaration), used as a `grep` */
-  private case class Lib(label: String, gav: GroupArtifactVersion, javadoc: JavadocJar, sourceFile: String, declaration: String, sourceRoot: String)
+  private case class Lib(label: String, gav: GroupArtifactVersion, javadoc: JavadocJar, sourceFile: String, declaration: String, sourceRoot: String, expected: Expected)
+
+  /** A declaration the docs read from the sources must have; `doc` is part of its KDoc. */
+  private case class Expected(fqn: String, id: String, kind: String, doc: Option[String]):
+    def link: String = s"source-docs/$id"
 
   private val coroutines = Lib(
     "kotlinx.coroutines (KMP root)",
@@ -62,6 +66,7 @@ object KotlinLibsSpec extends ZIOSpecDefault:
     "commonMain/Builders.common.kt",
     "public fun CoroutineScope.launch(",
     "commonMain/",
+    Expected("kotlinx.coroutines.launch", "kotlinx.coroutines.launch", "fun", Some("Launches a new *child coroutine*")),
   )
 
   private val coroutinesJvm = Lib(
@@ -71,6 +76,7 @@ object KotlinLibsSpec extends ZIOSpecDefault:
     "jvmMain/Dispatchers.kt",
     "public actual object Dispatchers",
     "jvmMain/",
+    Expected("kotlinx.coroutines.Dispatchers", "kotlinx.coroutines.Dispatchers$", "object", Some("Groups various implementations of `CoroutineDispatcher`.")),
   )
 
   private val splitties = Lib(
@@ -80,6 +86,7 @@ object KotlinLibsSpec extends ZIOSpecDefault:
     "androidMain/splitties/init/AppCtx.kt",
     "val appCtx: Context",
     "androidMain/",
+    Expected("splitties.init.appCtx", "splitties.init.appCtx", "val", Some("is initialized before")),
   )
 
   private val okio = Lib(
@@ -89,6 +96,8 @@ object KotlinLibsSpec extends ZIOSpecDefault:
     "jvmMain/okio/Buffer.kt",
     "actual class Buffer",
     "jvmMain/",
+    // The jvm module carries only the `actual`, which has no KDoc of its own.
+    Expected("okio.Buffer", "okio.Buffer", "class", None),
   )
 
   private val libs = List(coroutines, coroutinesJvm, splitties, okio)
@@ -171,7 +180,6 @@ object KotlinLibsSpec extends ZIOSpecDefault:
   private def isError(result: JMcpSchema.CallToolResult): Boolean =
     result.isError != null && result.isError
 
-  private val emptyResult = "\"result\"\\s*:\\s*\\[\\s*\\]".r
 
   // --- tests ---
 
@@ -204,6 +212,20 @@ object KotlinLibsSpec extends ZIOSpecDefault:
             assertZIO(Extractor.javadocSymbolContents(lib.gav, "index.html", Extractor.LinkBase.Jar).exit)(failsWithA[NotFoundError])
           case JavadocJar.Empty =>
             assertZIO(Extractor.javadocSymbolContents(lib.gav, "kotlinx/Anything.html", Extractor.LinkBase.Jar).exit)(failsWithA[Extractor.EmptyJar])
+      @@ MavenCentralRetry.aspect,
+
+      test("API docs: declarations read from the Kotlin sources, with their KDoc"):
+        for
+          contents <- ApiDocs.contents(lib.gav)
+          page     <- ApiDocs.page(lib.gav, lib.expected.link)
+          index    <- ApiDocs.index(lib.gav)
+        yield assertTrue(
+          contents.exists(c => c.fqn == lib.expected.fqn && c.link == lib.expected.link && c.kind == lib.expected.kind),
+          page.startsWith(s"# ${lib.expected.kind} ${lib.expected.fqn}"),
+          page.contains("```kotlin\n"),
+          lib.expected.doc.forall(page.contains),
+          index.contains("sources jar"),
+        )
       @@ MavenCentralRetry.aspect,
 
       test("sources: Kotlin files laid out by source set, with sizes"):
@@ -244,28 +266,28 @@ object KotlinLibsSpec extends ZIOSpecDefault:
         (symbols, symbolsBody) <- get(apiUrl("list-javadoc-symbols", lib))
         (index, indexBody)     <- get(apiUrl("javadoc-index", lib))
         (page, pageBody)       <- get(apiUrl("javadoc-symbol", lib, "link" -> "index.html"))
+        (decl, declBody)       <- get(apiUrl("javadoc-symbol", lib, "link" -> lib.expected.link))
         (files, filesBody)     <- get(apiUrl("list-source-files", lib))
         (source, sourceBody)   <- get(apiUrl("source-file", lib, "link" -> lib.sourceFile))
         (grep, grepBody)       <- get(apiUrl("source-file", lib, "link" -> lib.sourceFile, "grep" -> lib.declaration))
         (range, rangeBody)     <- get(apiUrl("source-file", lib, "link" -> lib.sourceFile, "startLine" -> "1", "endLine" -> "5"))
 
-        javadocAnswered        = lib.javadoc match
-          // The listing says there is no javadoc jar and points at the sources tools.
-          case JavadocJar.Missing =>
-            symbols.status == Status.NotFound && symbolsBody.contains("list_source_files") &&
-              index.status == Status.NotFound && indexBody.contains("list_source_files")
-          // An empty listing is an answer (the tool description tells agents to fall back
-          // to list_source_files); reading a page says the jar is empty and where to go.
-          case JavadocJar.Empty =>
-            symbols.status == Status.Ok && symbolsBody.fromJson[List[Json]].toOption.exists(_.isEmpty) &&
-              index.status == Status.NotFound && indexBody.contains("is empty") && indexBody.contains("list_source_files") &&
-              page.status == Status.NotFound && pageBody.contains("is empty") && !pageBody.contains("Pass a `link`")
+        // A jar path that isn't there: for an empty jar, the error says the jar is empty.
+        pageAnswered           = lib.javadoc match
+          case JavadocJar.Missing => page.status == Status.NotFound && pageBody.contains("list_source_files")
+          case JavadocJar.Empty   => page.status == Status.NotFound && pageBody.contains("is empty") && !pageBody.contains("Pass a `link`")
 
       yield
         assertTrue(
           latest.status == Status.Ok,
           latestBody == s"\"$expectedLatest\"",
-          javadocAnswered,
+          symbols.status == Status.Ok,
+          jsonLinks(symbolsBody).contains(lib.expected.link),
+          index.status == Status.Ok,
+          indexBody.contains("sources jar"),
+          decl.status == Status.Ok,
+          lib.expected.doc.forall(d => declBody.fromJson[String].exists(_.contains(d))),
+          pageAnswered,
           files.status == Status.Ok,
           jsonLinks(filesBody).contains(lib.sourceFile),
           source.status == Status.Ok,
@@ -288,13 +310,7 @@ object KotlinLibsSpec extends ZIOSpecDefault:
         (llms, llmsBody) <- get(URL(Path.root / "llms" / lib.gav.groupId.toString / lib.gav.artifactId.toString / lib.gav.version.toString))
         (indexHtml, _)   <- get(URL(versionPath(lib) / "index.html"))
 
-        versionAnswered  = lib.javadoc match
-          // No javadoc jar: the "no javadoc" page, listing the versions that exist.
-          case JavadocJar.Missing => version.status == Status.NotFound && html.contains(lib.gav.version.toString)
-          // An empty jar: the page says so and links to the sources, not an empty file list.
-          case JavadocJar.Empty =>
-            version.status == Status.Ok && html.contains("is empty") && !html.contains("does not contain an index.html") &&
-              html.contains(s"/api/list-source-files?groupId=${lib.gav.groupId}")
+        (decl, declHtml) <- get(URL(versionPath(lib) / "source-docs" / lib.expected.id))
 
         indexAnswered    = lib.javadoc match
           // No javadoc jar: back to the version page, which explains.
@@ -302,19 +318,22 @@ object KotlinLibsSpec extends ZIOSpecDefault:
             indexHtml.status.isRedirection && indexHtml.headers.get(Header.Location).exists(_.url.path == versionPath(lib))
           case JavadocJar.Empty => indexHtml.status == Status.NotFound
 
-        llmsAnswered     = lib.javadoc match
-          case JavadocJar.Missing => llms.status == Status.NotFound
-          case JavadocJar.Empty   =>
-            llms.status == Status.Ok && llmsBody.contains(s"# ${lib.gav.groupId}:${lib.gav.artifactId} ${lib.gav.version}") &&
-              llmsBody.contains("documents no symbols") && llmsBody.contains("list_source_files")
 
       yield
         assertTrue(
           latest.status.isRedirection,
           latest.headers.get(Header.Location).exists(_.url.path == Path.root / lib.gav.groupId.toString / lib.gav.artifactId.toString / expectedLatest.toString),
           artifact.status.isSuccess || artifact.status.isRedirection,
-          versionAnswered,
-          llmsAnswered,
+          // The version page lists the declarations read from the sources.
+          version.status == Status.Ok,
+          html.contains("no usable javadoc jar"),
+          html.contains(s"${versionPath(lib)}/${lib.expected.link}"),
+          decl.status == Status.Ok,
+          declHtml.contains(s"<h2>${lib.expected.kind} ${lib.expected.fqn}</h2>"),
+          // The doc's text up to its first markup, which the HTML renders as tags.
+          lib.expected.doc.forall(d => declHtml.contains(d.takeWhile(c => c != '`' && c != '*'))),
+          llms.status == Status.Ok,
+          llmsBody.contains(s"[${lib.expected.fqn}]("),
           indexAnswered,
         )
     @@ MavenCentralRetry.aspect
@@ -330,21 +349,20 @@ object KotlinLibsSpec extends ZIOSpecDefault:
             callTool(client, "get_javadoc_index", gavArgs(lib)),
             callTool(client, "list_source_files", gavArgs(lib)),
             callTool(client, "get_source_file", gavArgs(lib, "link" -> lib.sourceFile, "grep" -> lib.declaration)),
+            callTool(client, "get_javadoc_symbol", gavArgs(lib, "link" -> lib.expected.link)),
           )
         expectedLatest <- Extractor.latest(lib.gav.noVersion)
       yield
-        val (latest, symbols, index, files, source) = results
-        val javadocAnswered = lib.javadoc match
-          case JavadocJar.Missing => isError(symbols) && resultText(symbols).contains("list_source_files")
-          case JavadocJar.Empty   => !isError(symbols) && emptyResult.findFirstIn(resultText(symbols)).isDefined
+        val (latest, symbols, index, files, source, decl) = results
         assertTrue(
           !isError(latest),
           resultText(latest).contains(expectedLatest.toString),
-          javadocAnswered,
-          isError(index),
-          // A worded error, not zio-http-mcp's generic defect message, pointing at the sources.
-          resultText(index).contains(lib.gav.artifactId.toString),
-          resultText(index).contains("list_source_files"),
+          !isError(symbols),
+          resultText(symbols).contains(lib.expected.link),
+          !isError(index),
+          resultText(index).contains("sources jar"),
+          !isError(decl),
+          lib.expected.doc.forall(resultText(decl).contains),
           !isError(files),
           resultText(files).contains(lib.sourceFile),
           files.structuredContent() != null,

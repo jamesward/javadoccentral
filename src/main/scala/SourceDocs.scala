@@ -14,15 +14,17 @@ import scala.jdk.OptionConverters.*
  * API docs read straight from a library's source, for versions that publish no javadoc
  * jar or an empty one: each public type with its doc comment and its public members.
  *
- * Only parsers run (JavaParser for `.java`, scalameta for `.scala`): nothing is compiled,
- * resolved, or executed, so a malicious sources jar can at most cost parse time, which the
- * limits below bound. Kotlin (`.kt`) isn't read yet. The output is plain data, stored by
+ * Only parsers run (JavaParser for `.java`, scalameta for `.scala`, the Kotlin compiler's
+ * PSI parser for `.kt`, see [[KotlinSource]]): nothing is compiled, resolved, or executed,
+ * so a malicious sources jar can at most cost parse time, which the limits below bound.
+ * The output is plain data, stored by
  * [[SourceDocsStore]] so a version is parsed once; bump [[parserVersion]] when the output
  * changes, so stored results are parsed again.
  */
 object SourceDocs:
 
-  val parserVersion: Int = 1
+  // 2: Kotlin (versions stored with 0 declarations by version 1 are read again).
+  val parserVersion: Int = 2
 
   // JavaParser's Java enums, compared under strictEquality.
   private given keywordEq: CanEqual[Modifier.Keyword, Modifier.Keyword] = CanEqual.derived
@@ -39,7 +41,7 @@ object SourceDocs:
   private val maxSignatureChars = 1000
 
   enum Kind derives CanEqual, JsonCodec:
-    case Class, Interface, Enum, Record, Annotation, Trait, Object, Type, Def, Val, Var, Given, Constructor, Method, Field, EnumConstant
+    case Class, Interface, Enum, Record, Annotation, Trait, Object, Type, Def, Fun, Val, Var, Given, Constructor, Method, Field, EnumConstant
 
   /** A member of a declaration: a method, field, constructor, enum constant, `def`, `val`... */
   case class Member(kind: Kind, name: String, signature: String, line: Int, doc: Option[String]) derives JsonCodec
@@ -48,22 +50,24 @@ object SourceDocs:
   case class Declaration(fqn: String, kind: Kind, signature: String, path: String, line: Int, doc: Option[String], members: List[Member]) derives JsonCodec
 
   enum Language derives CanEqual:
-    case Java, Scala
+    case Java, Scala, Kotlin
 
   def language(path: String): Option[Language] =
     if path.endsWith("module-info.java") || path.endsWith("package-info.java") then None
     else if path.endsWith(".java") then Some(Language.Java)
     else if path.endsWith(".scala") then Some(Language.Scala)
+    else if path.endsWith(".kt") then Some(Language.Kotlin)
     else None
 
-  /** A file's declarations; nothing if it isn't Java or Scala, or doesn't parse. A
+  /** A file's declarations; nothing if it isn't Java, Scala or Kotlin, or doesn't parse. A
    *  pathologically nested file can overflow the parser's stack: that file is skipped too. */
   def parse(path: String, text: String): List[Declaration] =
     try
       language(path) match
-        case Some(Language.Java)  => parseJava(path, text)
-        case Some(Language.Scala) => parseScala(path, text)
-        case None                 => Nil
+        case Some(Language.Java)   => parseJava(path, text)
+        case Some(Language.Scala)  => parseScala(path, text)
+        case Some(Language.Kotlin) => KotlinSource.parse(path, text)
+        case None                  => Nil
     catch
       case _: StackOverflowError => Nil
       case scala.util.control.NonFatal(_) => Nil
@@ -79,15 +83,21 @@ object SourceDocs:
   def idOf(link: String): Option[String] =
     Option.when(link.startsWith(linkPrefix))(link.stripPrefix(linkPrefix)).filter(!_.isEmpty)
 
-  /** All of a version's declarations, one per [[id]] (a cross-built jar can hold a type
-   *  twice, e.g. under `jvm/` and `js/`), at most [[maxDeclarations]]. */
+  /**
+   * All of a version's declarations, one per [[id]], at most [[maxDeclarations]]. A
+   * cross-built or multiplatform jar can hold a declaration several times (`jvm/` and `js/`;
+   * Kotlin's `expect` in `commonMain` and its `actual`s): the first documented copy wins,
+   * usually the `expect`, since `actual`s rarely repeat the docs.
+   */
   def parseAll(files: Iterable[(String, String)]): List[Declaration] =
-    files.iterator.flatMap(parse).distinctBy(id).take(maxDeclarations).toList
+    val all = files.iterator.flatMap(parse).toList
+    val documented = all.filter(_.doc.isDefined).groupBy(id).view.mapValues(_.head).toMap
+    all.distinctBy(id).map(d => documented.getOrElse(id(d), d)).take(maxDeclarations)
 
   // ---- markdown ----
 
   private def fence(path: String): String =
-    if path.endsWith(".scala") then "scala" else "java"
+    if path.endsWith(".scala") then "scala" else if path.endsWith(".kt") then "kotlin" else "java"
 
   private def kindName(kind: Kind): String =
     kind match
@@ -139,7 +149,8 @@ object SourceDocs:
 
   private val whitespace = "\\s+".r
 
-  private def oneLine(text: String): String =
+  /** Shared with [[KotlinSource]]. */
+  def oneLine(text: String): String =
     val flat = whitespace.replaceAllIn(text.trim, " ")
     if flat.length <= maxSignatureChars then flat else flat.take(maxSignatureChars) + " …"
 
@@ -371,22 +382,53 @@ object SourceDocs:
   private val docPrefix  = "^\\s*\\*\\s?".r
 
   /** A `/** ... */` comment as markdown: wiki syntax, `[[links]]` and `@tags`. */
-  def renderScaladoc(comment: String): Option[String] =
+  /** A `/** ... */` comment's text and its `@tag`s, each tag with its continuation lines. */
+  private def docTags(comment: String): (String, Vector[(String, String)]) =
     val body  = comment.stripPrefix("/**").stripSuffix("*/")
     val lines = body.linesIterator.map(l => docPrefix.replaceFirstIn(l, "")).toList
-    // Group each `@tag` with its continuation lines.
     val (text, tags) = lines.foldLeft((Vector.empty[String], Vector.empty[(String, String)])):
       case ((text, tags), l) =>
         l.trim match
           case tagLine(tag, rest)              => (text, tags :+ (tag -> rest))
           case more if tags.nonEmpty           => (text, tags.init :+ (tags.last._1 -> s"${tags.last._2}\n$more".trim))
           case _                               => (text :+ l, tags)
-    def all(tag: String)   = tags.collect { case (t, v) if t == tag => scaladocMarkup(v) }
-    def named(tag: String) = all(tag).map: v =>
-      val space = v.indexOf(' ')
-      if space < 0 then s"`$v`" else s"`${v.substring(0, space)}` ${v.substring(space + 1)}"
+    (text.mkString("\n"), tags)
+
+  /** `@param name text` as "`name` text". */
+  private def namedTag(value: String): String =
+    val space = value.indexOf(' ')
+    if space < 0 then s"`$value`" else s"`${value.substring(0, space)}` ${value.substring(space + 1)}"
+
+  private val kdocLink = "\\[([^\\]\\[]+)\\](?!\\()".r
+
+  /**
+   * A KDoc comment as markdown. KDoc already is markdown; only its `[Symbol]` links (which
+   * point at declarations, not URLs) become code, and its `@tags` sections, as for Scaladoc.
+   */
+  def renderKdoc(comment: String): Option[String] =
+    val (text, tags) = docTags(comment)
+    def markup(s: String) = kdocLink.replaceAllIn(s, m => scala.util.matching.Regex.quoteReplacement(s"`${m.group(1)}`").nn).trim
+    def all(tag: String)   = tags.collect { case (t, v) if t == tag => markup(v) }
+    def named(tag: String) = all(tag).map(namedTag)
     capDoc(
-      scaladocMarkup(text.mkString("\n")) +
+      markup(text) +
+        section("Receiver", all("receiver")) +
+        section("Parameters", named("param")) +
+        section("Properties", named("property")) +
+        section("Constructor", all("constructor")) +
+        section("Returns", all("return")) +
+        section("Throws", named("throws") ++ named("exception")) +
+        section("Samples", all("sample").map(s => s"`$s`")) +
+        section("Since", all("since")) +
+        section("See", all("see"))
+    )
+
+  def renderScaladoc(comment: String): Option[String] =
+    val (text, tags) = docTags(comment)
+    def all(tag: String)   = tags.collect { case (t, v) if t == tag => scaladocMarkup(v) }
+    def named(tag: String) = all(tag).map(namedTag)
+    capDoc(
+      scaladocMarkup(text) +
         section("Type parameters", named("tparam")) +
         section("Parameters", named("param")) +
         section("Returns", all("return")) +

@@ -70,7 +70,7 @@ object ApiDocs:
 
   /** The version's documented symbols, from its javadoc jar or else its sources. Fails as
    *  `javadocContents` does when there's neither (a missing jar), and is empty for an empty
-   *  javadoc jar with no Java or Scala sources. */
+   *  javadoc jar with no Java, Scala or Kotlin sources. */
   def contents(gav: GroupArtifactVersion): ZIO[Env, Extractor.JarError, Set[Extractor.Content]] =
     run(gav).flatMap:
       case FromJavadoc(_, contents)                 => ZIO.succeed(contents.toSet)
