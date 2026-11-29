@@ -2,7 +2,6 @@ import SourceDocs.Summary
 import com.jamesward.zio_mavencentral.MavenCentral
 import com.jamesward.zio_mavencentral.MavenCentral.{GroupArtifactVersion, MavenCentralRepo}
 import zio.*
-import zio.direct.*
 import zio.http.Client
 
 /**
@@ -90,15 +89,13 @@ object ApiDocs:
         sourcePage(gav, link, missing)
 
   private def sourcePage(gav: GroupArtifactVersion, link: String, missing: PageError): ZIO[Env, PageError, String] =
-    defer:
-      run(gav).run match
-        case FromSources(_, declarations) =>
-          val id    = SourceDocs.idOf(link).getOrElse("")
-          val found = ZIO.when(declarations.exists(_.id == id))(SourceDocsStore.declaration(gav, id)).run.flatten
-          found match
-            case Some(declaration) => SourceDocs.renderDeclaration(coordinates(gav), declaration)
-            case None              => ZIO.fail(Extractor.JavadocFileNotFound(gav, link)).run
-        case _ => ZIO.fail(missing).run
+    run(gav).flatMap:
+      case FromSources(_, declarations) =>
+        // Only a listed id is looked up: an unknown link is a missing page.
+        val listed = SourceDocs.idOf(link).filter(id => declarations.exists(_.id == id))
+        ZIO.foreach(listed)(SourceDocsStore.declaration(gav, _)).map(_.flatten).someOrFail(Extractor.JavadocFileNotFound(gav, link))
+          .map(SourceDocs.renderDeclaration(coordinates(gav), _))
+      case _ => ZIO.fail(missing)
 
   /** The overview: the javadoc jar's index page, or one listing the declarations read
    *  from the sources when there's no usable javadoc jar. */

@@ -6,7 +6,6 @@ import com.jamesward.zio_mavencentral.MavenCentral
 import com.jamesward.zio_mavencentral.MavenCentral.{ArtifactId, GroupArtifact, GroupArtifactVersion, GroupId, GroupIdNotFoundError, GroupIdOrArtifactIdNotFoundError, MavenCentralRepo, Version}
 import zio.*
 import zio.concurrent.ConcurrentMap
-import zio.direct.*
 import zio.http.Header
 
 import java.time.{OffsetDateTime, ZoneOffset}
@@ -54,9 +53,10 @@ object MavenCache:
 
   val layer: ZLayer[DataSource, Nothing, MavenCache] =
     ZLayer.fromZIO:
-      defer:
-        val ds = ZIO.service[DataSource].run
-        MavenCache(ds, ConcurrentMap.empty[String, Promise[Nothing, Unit]].run)
+      for
+        ds         <- ZIO.service[DataSource]
+        refreshing <- ConcurrentMap.empty[String, Promise[Nothing, Unit]]
+      yield MavenCache(ds, refreshing)
 
   private case class MetadataRow(versions: Vector[String], etag: Option[String], lastModified: Option[OffsetDateTime], fromFallback: Boolean, fetchedAt: OffsetDateTime) derives DbCodec
   private case class ListingRow(artifactIds: Vector[String], fromFallback: Boolean, fetchedAt: OffsetDateTime) derives DbCodec
@@ -98,20 +98,18 @@ object MavenCache:
 
   private def cachedVersions(ga: GroupArtifact, wanted: Option[Version]): ZIO[MavenCache & MavenCentralRepo, VersionsError, Seq[Version]] =
     if !storable(ga.groupId, ga.artifactId) then uncachedVersions(ga)
-    else defer:
-      val missing = isNotFound("artifact", gaKey(ga)).run
-      if missing then ZIO.fail(GroupIdOrArtifactIdNotFoundError(ga.groupId, ga.artifactId)).run
-      else
-        readMetadata(ga).run match
-          case None => fetchVersions(ga, None).run
-          case Some(cached) =>
-            val versions = cached.value.versions.map(Version(_))
-            val ttl = if cached.fromFallback then fallbackTtl else metadataTtl
-            val unknown = wanted.exists(v => !versions.contains(v)) && cached.age > unknownVersionRefresh
-            if unknown then fetchVersions(ga, Some(cached.value)).orElseSucceed(versions).run
-            else
-              if cached.age > ttl then refreshInBackground(s"metadata $ga", fetchVersions(ga, Some(cached.value)).unit).run
-              versions
+    else
+      isNotFound("artifact", gaKey(ga)).flatMap: missing =>
+        if missing then ZIO.fail(GroupIdOrArtifactIdNotFoundError(ga.groupId, ga.artifactId))
+        else
+          readMetadata(ga).flatMap:
+            case None => fetchVersions(ga, None)
+            case Some(cached) =>
+              val versions = cached.value.versions.map(Version(_))
+              val ttl = if cached.fromFallback then fallbackTtl else metadataTtl
+              val unknown = wanted.exists(v => !versions.contains(v)) && cached.age > unknownVersionRefresh
+              if unknown then fetchVersions(ga, Some(cached.value)).orElseSucceed(versions)
+              else refreshInBackground(s"metadata $ga", fetchVersions(ga, Some(cached.value)).unit).when(cached.age > ttl).as(versions)
 
   private def uncachedVersions(ga: GroupArtifact): ZIO[MavenCentralRepo, VersionsError, Seq[Version]] =
     MavenCentral.mavenMetadata(ga.groupId, ga.artifactId).map(m => MavenCentral.versionsOf(m.value)).catchAll:
@@ -157,20 +155,18 @@ object MavenCache:
       MavenCentral.searchArtifacts(groupId).map(_.value).catchAll:
         case e: GroupIdNotFoundError => ZIO.fail(e)
         case t: Throwable            => ZIO.fail(Unavailable(Option(t.getMessage).getOrElse(t.getClass.getSimpleName.nn)))
-    else defer:
-      val missing = isNotFound("group", groupId.toString).run
-      if missing then ZIO.fail(GroupIdNotFoundError(groupId)).run
-      else
-        readListing(groupId).run match
-          case None => fetchArtifacts(groupId, None).run
-          case Some(cached) =>
-            val ids = cached.value.artifactIds.map(ArtifactId(_))
-            val ttl = if cached.fromFallback then fallbackTtl else listingTtl
-            val unknown = wanted.exists(a => !ids.contains(a)) && cached.age > unknownArtifactRefresh
-            if unknown then fetchArtifacts(groupId, Some(cached.value)).orElseSucceed(ids).run
-            else
-              if cached.age > ttl then refreshInBackground(s"listing $groupId", fetchArtifacts(groupId, Some(cached.value)).unit).run
-              ids
+    else
+      isNotFound("group", groupId.toString).flatMap: missing =>
+        if missing then ZIO.fail(GroupIdNotFoundError(groupId))
+        else
+          readListing(groupId).flatMap:
+            case None => fetchArtifacts(groupId, None)
+            case Some(cached) =>
+              val ids = cached.value.artifactIds.map(ArtifactId(_))
+              val ttl = if cached.fromFallback then fallbackTtl else listingTtl
+              val unknown = wanted.exists(a => !ids.contains(a)) && cached.age > unknownArtifactRefresh
+              if unknown then fetchArtifacts(groupId, Some(cached.value)).orElseSucceed(ids)
+              else refreshInBackground(s"listing $groupId", fetchArtifacts(groupId, Some(cached.value)).unit).when(cached.age > ttl).as(ids)
 
   private def fetchArtifacts(groupId: GroupId, cached: Option[ListingRow]): ZIO[MavenCache & MavenCentralRepo, ArtifactsError, Seq[ArtifactId]] =
     MavenCentral.searchArtifacts(groupId).foldZIO(
@@ -195,23 +191,23 @@ object MavenCache:
   /** Remembers that repo1 has no `classifier` jar for this version: for [[missingJarTtl]] when the version is published, else [[notFoundTtl]]. */
   def recordMissingJar(classifier: String, gav: GroupArtifactVersion): ZIO[MavenCache, Nothing, Unit] =
     if !storable(gav) then ZIO.unit
-    else defer:
-      val cached = readMetadata(gav.noVersion).run
-      val published = cached.exists(_.value.versions.contains(gav.version.toString))
-      recordNotFound(classifier, gav.toString, if published then missingJarTtl else notFoundTtl).run
+    else
+      readMetadata(gav.noVersion).flatMap: cached =>
+        val published = cached.exists(_.value.versions.contains(gav.version.toString))
+        recordNotFound(classifier, gav.toString, if published then missingJarTtl else notFoundTtl)
 
   // ---- Background refresh: one per key ----
 
   private def refreshInBackground(key: String, refresh: ZIO[MavenCache & MavenCentralRepo, Any, Unit]): ZIO[MavenCache & MavenCentralRepo, Nothing, Unit] =
-    defer:
-      val cache   = ZIO.service[MavenCache].run
-      val promise = Promise.make[Nothing, Unit].run
-      val running = cache.refreshing.putIfAbsent(key, promise).run
-      if running.isEmpty then
-        refresh.ignoreLogged
-          .ensuring(cache.refreshing.remove(key) *> promise.succeed(()))
-          .forkDaemon.run
-      ()
+    for
+      cache   <- ZIO.service[MavenCache]
+      promise <- Promise.make[Nothing, Unit]
+      running <- cache.refreshing.putIfAbsent(key, promise)
+      _       <- refresh.ignoreLogged
+                   .ensuring(cache.refreshing.remove(key) *> promise.succeed(()))
+                   .forkDaemon
+                   .when(running.isEmpty)
+    yield ()
 
   // ---- Postgres ----
 
@@ -223,13 +219,13 @@ object MavenCache:
     Clock.instant.map(now => Duration.fromInterval(at.toInstant.nn, now))
 
   private def readMetadata(ga: GroupArtifact): ZIO[MavenCache, Nothing, Option[Cached[MetadataRow]]] =
-    defer:
-      val row = withDb("read", Option.empty[MetadataRow]):
-        sql"""select versions, etag, last_modified, from_fallback, fetched_at from artifact_metadata
-              where group_id = ${ga.groupId.toString} and artifact_id = ${ga.artifactId.toString}""".zQuery[MetadataRow].map(_.headOption)
-      .run
-      ZIO.foreachDiscard(row)(_ => touchAccessed(ga)).run
-      ZIO.foreach(row)(r => age(r.fetchedAt).map(Cached(r, _, r.fromFallback))).run
+    for
+      row    <- withDb("read", Option.empty[MetadataRow]):
+                  sql"""select versions, etag, last_modified, from_fallback, fetched_at from artifact_metadata
+                        where group_id = ${ga.groupId.toString} and artifact_id = ${ga.artifactId.toString}""".zQuery[MetadataRow].map(_.headOption)
+      _      <- ZIO.foreachDiscard(row)(_ => touchAccessed(ga))
+      cached <- ZIO.foreach(row)(r => age(r.fetchedAt).map(Cached(r, _, r.fromFallback)))
+    yield cached
 
   private def writeMetadata(ga: GroupArtifact, versions: Seq[Version], etag: Option[String], lastModified: Option[OffsetDateTime], fromFallback: Boolean): ZIO[MavenCache, Nothing, Unit] =
     val vs = versions.map(_.toString).toVector
@@ -256,16 +252,18 @@ object MavenCache:
               and accessed_at < now() - interval '1 day'""".zUpdate.unit
 
   private def readListing(groupId: GroupId): ZIO[MavenCache, Nothing, Option[Cached[ListingRow]]] =
-    defer:
-      val row = withDb("read", Option.empty[ListingRow]):
-        sql"""select artifact_ids, from_fallback, fetched_at from group_listing where group_id = ${groupId.toString}""".zQuery[ListingRow].map(_.headOption)
-      .run
-      ZIO.foreachDiscard(row): _ =>
-        withDb("touch", ()):
-          sql"""update group_listing set accessed_at = now()
-                where group_id = ${groupId.toString} and accessed_at < now() - interval '1 day'""".zUpdate.unit
-      .run
-      ZIO.foreach(row)(r => age(r.fetchedAt).map(Cached(r, _, r.fromFallback))).run
+    for
+      row    <- withDb("read", Option.empty[ListingRow]):
+                  sql"""select artifact_ids, from_fallback, fetched_at from group_listing where group_id = ${groupId.toString}""".zQuery[ListingRow].map(_.headOption)
+      _      <- ZIO.foreachDiscard(row)(_ => touchListing(groupId))
+      cached <- ZIO.foreach(row)(r => age(r.fetchedAt).map(Cached(r, _, r.fromFallback)))
+    yield cached
+
+  /** Marks a listing read, at most once a day. */
+  private def touchListing(groupId: GroupId): ZIO[MavenCache, Nothing, Unit] =
+    withDb("touch", ()):
+      sql"""update group_listing set accessed_at = now()
+            where group_id = ${groupId.toString} and accessed_at < now() - interval '1 day'""".zUpdate.unit
 
   private def writeListing(groupId: GroupId, artifactIds: Seq[ArtifactId], fromFallback: Boolean): ZIO[MavenCache, Nothing, Unit] =
     val ids = artifactIds.map(_.toString).toVector
@@ -291,10 +289,11 @@ object MavenCache:
   /** Deletes rows not read in [[unusedFor]] and expired "not found"s. */
   val prune: ZIO[MavenCache, Nothing, Unit] =
     val days = unusedFor.toDays.toInt
-    defer:
-      val metadata = withDb("prune", 0)(sql"delete from artifact_metadata where accessed_at < now() - make_interval(days => $days)".zUpdate).run
-      val listings = withDb("prune", 0)(sql"delete from group_listing where accessed_at < now() - make_interval(days => $days)".zUpdate).run
-      val notFound = withDb("prune", 0)(sql"delete from not_found where expires_at < now()".zUpdate).run
-      ZIO.logAnnotate(
-        LogAnnotation("metadata", metadata.toString), LogAnnotation("listings", listings.toString), LogAnnotation("notFound", notFound.toString),
-      )(ZIO.logInfo("Maven cache pruned")).run
+    for
+      metadata <- withDb("prune", 0)(sql"delete from artifact_metadata where accessed_at < now() - make_interval(days => $days)".zUpdate)
+      listings <- withDb("prune", 0)(sql"delete from group_listing where accessed_at < now() - make_interval(days => $days)".zUpdate)
+      notFound <- withDb("prune", 0)(sql"delete from not_found where expires_at < now()".zUpdate)
+      _        <- ZIO.logAnnotate(
+                    LogAnnotation("metadata", metadata.toString), LogAnnotation("listings", listings.toString), LogAnnotation("notFound", notFound.toString),
+                  )(ZIO.logInfo("Maven cache pruned"))
+    yield ()

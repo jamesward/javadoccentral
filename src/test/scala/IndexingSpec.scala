@@ -1,7 +1,6 @@
 import com.jamesward.zio_mavencentral.MavenCentral.{ArtifactId, GroupArtifact, GroupArtifactVersion, GroupId, Version}
 import zio.*
 import zio.concurrent.ConcurrentMap
-import zio.direct.*
 import zio.test.*
 
 import java.sql.Connection
@@ -29,47 +28,51 @@ object IndexingSpec extends ZIOSpecDefault:
   override def spec = suite("SymbolSearch.Indexing")(
 
     test("writes a new artifact, skips the same or an older version, and writes a newer one"):
-      defer:
-        val first = Indexing.run(candidate("2.0", "com.example.JevJudge")).run
-        val same = Indexing.run(candidate("2.0", "com.example.Other")).run
-        val older = Indexing.run(candidate("1.0", "com.example.Old")).run
-        val newer = Indexing.run(candidate("3.0", "com.example.Newer")).run
-        val guard = ZIO.serviceWithZIO[SymbolSearch.SymbolSearchGuard](_.active.toList).run
-        assertTrue(
-          written(first).contains("2.0"),
-          upToDate(same).contains("2.0"),
-          upToDate(older).contains("2.0"),
-          written(newer).contains("3.0"),
-          SymbolIndex.exact("newer").run == Set(judge),
-          SymbolIndex.exact("jevjudge").run.isEmpty,
-          guard.isEmpty,
-        )
+      for
+        first    <- Indexing.run(candidate("2.0", "com.example.JevJudge"))
+        same     <- Indexing.run(candidate("2.0", "com.example.Other"))
+        older    <- Indexing.run(candidate("1.0", "com.example.Old"))
+        newer    <- Indexing.run(candidate("3.0", "com.example.Newer"))
+        guard    <- ZIO.serviceWithZIO[SymbolSearch.SymbolSearchGuard](_.active.toList)
+        newest   <- SymbolIndex.exact("newer")
+        replaced <- SymbolIndex.exact("jevjudge")
+      yield assertTrue(
+        written(first).contains("2.0"),
+        upToDate(same).contains("2.0"),
+        upToDate(older).contains("2.0"),
+        written(newer).contains("3.0"),
+        newest == Set(judge),
+        replaced.isEmpty,
+        guard.isEmpty,
+      )
     ,
     test("is Busy while another fiber holds the artifact's claim"):
-      defer:
-        val guard = ZIO.service[SymbolSearch.SymbolSearchGuard].run.active
-        guard.put(judge, ()).run
-        val result = Indexing.run(candidate("1.0", "com.example.A")).run
-        assertTrue(result == (Skipped.Busy: Skipped), SymbolIndex.exact("a").run.isEmpty)
+      for
+        guard   <- ZIO.serviceWith[SymbolSearch.SymbolSearchGuard](_.active)
+        _       <- guard.put(judge, ())
+        result  <- Indexing.run(candidate("1.0", "com.example.A"))
+        indexed <- SymbolIndex.exact("a")
+      yield assertTrue(result == (Skipped.Busy: Skipped), indexed.isEmpty)
     ,
     test("a write is Superseded when a newer version is indexed while it waits for the row lock"):
       ZIO.scoped:
-        defer:
-          Indexing.run(candidate("1.0", "com.example.Old")).run
-          val dataSource = ZIO.serviceWith[SymbolIndex](_.dataSource).run
-          val lock = connection(dataSource).run
-          execute(lock, "select id from artifact where group_id = 'com.example' and artifact_id = 'judge' for update").run
-          val fiber = Indexing.run(candidate("2.0", "com.example.Middle")).fork.run
-          lockWaiters(dataSource).repeat(Schedule.recurUntil[Int](_ > 0) && Schedule.spaced(20.millis)).timeoutFail("never waited")(10.seconds).run
-          execute(lock, "update artifact set indexed_version = '3.0' where group_id = 'com.example' and artifact_id = 'judge'").run
-          commit(lock).run
-          val result = fiber.join.run
-          assertTrue(result == (Skipped.Superseded: Skipped), SymbolIndex.exact("middle").run.isEmpty)
+        for
+          _          <- Indexing.run(candidate("1.0", "com.example.Old"))
+          dataSource <- ZIO.serviceWith[SymbolIndex](_.dataSource)
+          lock       <- connection(dataSource)
+          _          <- execute(lock, "select id from artifact where group_id = 'com.example' and artifact_id = 'judge' for update")
+          fiber      <- Indexing.run(candidate("2.0", "com.example.Middle")).fork
+          _          <- lockWaiters(dataSource).repeat(Schedule.recurUntil[Int](_ > 0) && Schedule.spaced(20.millis)).timeoutFail("never waited")(10.seconds)
+          _          <- execute(lock, "update artifact set indexed_version = '3.0' where group_id = 'com.example' and artifact_id = 'judge'")
+          _          <- commit(lock)
+          result     <- fiber.join
+          indexed    <- SymbolIndex.exact("middle")
+        yield assertTrue(result == (Skipped.Superseded: Skipped), indexed.isEmpty)
     @@ TestAspect.withLiveClock
 
   ).provide(PostgresContainer.freshDatabase, SymbolIndex.layer, guardLayer)
 
-  // JDBC helpers outside `defer`, which rejects the blocking Java calls' mutable results.
+  // JDBC helpers.
   private def connection(dataSource: DataSource): ZIO[Scope, Throwable, Connection] =
     ZIO.acquireRelease(
       ZIO.attemptBlocking:

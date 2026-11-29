@@ -22,8 +22,6 @@ This is a **server** project (Heroku). Build plugins: sbt-native-packager
   `html-to-markdown` 3.x ships Java 25 bytecode, `build.sbt` requires Java 25+,
   and `.sbtopts` / `javaOptions` include JDK 25-only JVM flags
   (`--sun-misc-unsafe-memory-access=allow`).
-- **Prerelease:** `zio-direct` has only `1.0.0-RC*` releases; keep the newest RC
-  until a stable release exists.
 - **Compatibility constraint:** keep the zio-schema / zio-json versions binary
   compatible with the pinned `zio-http-mcp` (see the comment in `build.sbt`).
 - **Git source dependencies (fallback):** if publishing to Maven Central is
@@ -311,7 +309,7 @@ and note that agent docs are authoritative.
 - Scala 3 (3.10.x) with `-language:strictEquality`, `-deprecation`, `-Werror`
 - ZIO 2 for effects, concurrency, and application wiring
 - zio-http for HTTP server and client
-- zio-direct (`defer`/`.run`) as the primary effect composition style
+- `for`-comprehensions for effect composition (no zio-direct; see below)
 - zio-cache for in-memory caching (prefer `ScopedCache` when cached values own external resources — see "Caching disk-backed values" below)
 - Postgres (Heroku Postgres, `pg_trgm`) for the symbol search index, via
   magnum / zio-magnum on a HikariCP pool; schema managed by Flyway
@@ -321,29 +319,28 @@ and note that agent docs are authoritative.
 
 ### Effect Composition
 
-Prefer `zio-direct` (`defer`/`.run`) over for-comprehensions or flatMap chains:
+Compose effects with `for`-comprehensions (or `map` / `flatMap` / `*>` where one step
+reads better), per the `zen-of-scala` skill. Don't use zio-direct (`defer` / `.run`):
+it was removed from this code base in Nov 2026.
 
 ```scala
-defer:
-  val blocker = ZIO.service[FetchBlocker].run.blocker
-  val tmpDir = ZIO.service[TmpDir].run
-  val javadocDir = File(tmpDir.dir, groupArtifactVersion.toString)
-  // ...
+for
+  blocker <- ZIO.serviceWith[FetchBlocker](_.blocker)
+  tmpDir  <- ZIO.service[TmpDir]
+  result  <- doWork(tmpDir, blocker)
+yield result
 ```
 
-Do NOT nest `defer` blocks. If a sub-effect is complex, extract it into its own method with its own `defer`:
+Keep a `for` flat: extract a complex sub-step into its own method returning a `ZIO`.
+An effectful branch is an effect per branch (`cond.flatMap(c => if c then a else b)`,
+`effect.when(cond)`); a `.run` inside an `assertTrue` becomes a bound value first
+(`SymbolIndexSpec`'s `finds` checks a list of lookups at once). Align the `<-` / `=`
+of a `for`'s enumerators.
 
-```scala
-// Good: separate methods, each with own defer
-private def evictCrawlerCache(gav: GAV): ZIO[...] =
-  defer:
-    // ...
-
-private def scheduleCrawlerEviction(gav: GAV): ZIO[...] =
-  defer:
-    val fiber = evictCrawlerCache(gav).delay(crawlerEvictDelay).forkDaemon.run
-    // ...
-```
+zio-direct is still on the classpath transitively: `zio-mavencentral` (0.18.0) and
+`zio-http-guard` (0.3.0) use it, and their compiled code calls its runtime
+(`zio.direct.ZioMonad`), so it can't be excluded until they drop it and are
+republished. Don't import it here.
 
 ### Scala 3 Syntax
 
@@ -407,11 +404,7 @@ cache reference must live until the last reader is done.
   ```scala
   // Correct: the daemon owns its Scope.
   def indexJavadocContents(gav): ZIO[…, Nothing, Unit] =
-    val work = ZIO.scoped:
-      defer:
-        val (_, contents) = Extractor.javadocContents(gav).timed.run
-        …
-    work.forkDaemon.unit
+    ZIO.scoped(Extractor.javadocContents(gav).flatMap(…)).forkDaemon.unit
   ```
 - **Don't declare phantom `Scope`.** If a method's body doesn't actually
   use `Scope` (e.g. `Extractor.latest` which only calls
@@ -427,8 +420,6 @@ cache reference must live until the last reader is done.
 - Prefer `.delay(duration)` over `ZIO.sleep(duration) *> effect`
 - Prefer `ZIO.foreachDiscard(option)(...)` over `ZIO.whenCase(option) { case Some(x) => ... }` for running an effect on an `Option`
 - Prefer `ZIO.whenCase` only when matching on non-Option types or multiple cases
-- zio-direct rejects mutable collections inside `defer`, including the `Array`
-  from `String.split`. Do that parsing in a plain (non-`defer`) method.
 
 ### `AllValuesAreNullable` gotcha (Extractor.scala)
 
@@ -700,12 +691,13 @@ is read from the sources jar instead:
   for such links, and an unknown one is `JavadocFileNotFound`, not a re-parse.
   `/llms` links them to `/api/javadoc-symbol`. The browse HTML pages don't show
   them yet.
-- scalameta is the **2.13 build** (`CrossVersion.for3Use2_13`): zio-direct (via
-  quill-util → scalafmt) already puts `scalameta_2.13` on the compile classpath,
-  and a `_3` and a `_2.13` build can't coexist. Depending on the `scalameta`
-  umbrella module moves the whole family to one version (4.4.29 → 4.17.4);
-  zio-direct's compile-error messages (formatted by scalafmt) still render. Its
-  `sourcecode_2.13` is excluded for the `sourcecode_3` already present.
+- scalameta is the **2.13 build** (`CrossVersion.for3Use2_13`): the zio-direct that
+  `zio-mavencentral` and `zio-http-guard` bring (via quill-util → scalafmt) puts
+  `scalameta_2.13` on the classpath, and a `_3` and a `_2.13` build can't coexist.
+  Depending on the `scalameta` umbrella module moves the whole family to one
+  version (4.4.29 → 4.17.4). Its `sourcecode_2.13` is excluded for the
+  `sourcecode_3` already present. Once both libraries drop zio-direct, depend on
+  `"org.scalameta" %% "parsers"` instead.
 
 ### Maven Central access
 
@@ -789,10 +781,10 @@ The pattern used here:
 ```scala
 // Scoped lookup — returns ZIO[Scope, E, File] and registers a cleanup finalizer.
 def javadoc(gav: GAV): ZIO[Client & TmpDir & Scope, NotFoundError, File] =
-  defer:
-    val dir = extractTo(tmpDir, gav).run
-    ZIO.addFinalizer(deleteDirBlocking(dir).ignoreLogged).run
-    dir
+  for
+    dir <- extractTo(tmpDir, gav)
+    _   <- ZIO.addFinalizer(deleteDirBlocking(dir).ignoreLogged)
+  yield dir
 
 val cache = ScopedCache.makeWith(capacity, ScopedLookup(Extractor.javadoc)):
   case Exit.Success(_) => javadocCacheTtl

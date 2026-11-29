@@ -5,7 +5,6 @@ import com.jamesward.zio_mavencentral.{JarCache, MavenCentral}
 import com.jamesward.zio_mavencentral.MavenCentral.{ArtifactId, GroupArtifact, GroupArtifactVersion, GroupId, JarMeta, Listings, MavenCentralRepo, Mirror, NotFoundError}
 import nl.vroste.rezilience.Bulkhead
 import zio.*
-import zio.direct.*
 import zio.http.{Client, Handler, MediaType, Method, Request, Response, Routes, Server, Status, URL, trailing}
 import zio.test.*
 
@@ -33,15 +32,16 @@ object MavenCacheSpec extends ZIOSpecDefault:
 
   private val fakesLayer: ZLayer[Server, Nothing, Fakes] =
     ZLayer.fromZIO:
-      defer:
-        val answers = Ref.make(Map.empty[String, Answer]).run
-        val seen    = Ref.make(Chunk.empty[(String, String)]).run
-        val handler = Handler.fromFunctionZIO[Request]: request =>
+      for
+        answers <- Ref.make(Map.empty[String, Answer])
+        seen    <- Ref.make(Chunk.empty[(String, String)])
+        handler = Handler.fromFunctionZIO[Request]: request =>
           val segments = request.path.segments
           val mirror   = segments.headOption.getOrElse("")
           val path     = segments.drop(2).mkString("/") + (if request.path.hasTrailingSlash then "/" else "")
           seen.update(_ :+ (mirror -> path)) *> answers.get.map(_.get(mirror).fold(Response.status(Status.NotFound))(_(path, request)))
-        val port = Server.install(Routes(Method.ANY / trailing -> handler)).run
+        port    <- Server.install(Routes(Method.ANY / trailing -> handler))
+      yield
         Fakes(answers, seen, port)
 
   private val repoLayer: ZLayer[Client & Fakes, Nothing, MavenCentralRepo] =
@@ -89,64 +89,67 @@ object MavenCacheSpec extends ZIOSpecDefault:
 
   def spec = suite("MavenCache")(
     test("versions: the second read comes from Postgres, not upstream") {
-      defer:
-        val fakes = ZIO.service[Fakes].run
-        clearDb.run
-        fakes.set("repo1")(((_, _) => Response.text(metadata("1.0", "1.1")))).run
-        val first  = MavenCache.versions(ga).run
-        fakes.clearSeen.run
-        val second = MavenCache.versions(ga).run
-        val asked  = fakes.asked("repo1").run
+      for
+        fakes  <- ZIO.service[Fakes]
+        _      <- clearDb
+        _      <- fakes.set("repo1")(((_, _) => Response.text(metadata("1.0", "1.1"))))
+        first  <- MavenCache.versions(ga)
+        _      <- fakes.clearSeen
+        second <- MavenCache.versions(ga)
+        asked  <- fakes.asked("repo1")
+      yield
         assertTrue(first.map(_.toString) == Seq("1.1", "1.0"), second == first, asked.isEmpty)
     },
     test("a stale row is served at once and revalidated in the background with a 304") {
-      defer:
-        val fakes = ZIO.service[Fakes].run
-        clearDb.run
-        val answer: Answer = (_, request) =>
-          if request.headers.get("If-None-Match").contains("\"v1\"") then Response.status(Status.NotModified)
-          else Response.text(metadata("1.0")).addHeader("ETag", "\"v1\"")
-        fakes.set("repo1")(answer).run
-        MavenCache.versions(ga).run
-        age(2.hours).run
-        fakes.clearSeen.run
-        val (took, stale) = MavenCache.versions(ga).timed.run
-        awaitAsked(fakes, "repo1", metadataPath, 1).run
+      val answer: Answer = (_, request) =>
+        if request.headers.get("If-None-Match").contains("\"v1\"") then Response.status(Status.NotModified)
+        else Response.text(metadata("1.0")).addHeader("ETag", "\"v1\"")
+      for
+        fakes         <- ZIO.service[Fakes]
+        _             <- clearDb
+        _             <- fakes.set("repo1")(answer)
+        _             <- MavenCache.versions(ga)
+        _             <- age(2.hours)
+        _             <- fakes.clearSeen
+        (took, stale) <- MavenCache.versions(ga).timed
+        _             <- awaitAsked(fakes, "repo1", metadataPath, 1)
         // Give the refresh a moment to store its result.
-        val refreshed = ZIO.serviceWithZIO[DataSource] { ds =>
-          given DataSource = ds
-          sql"select count(*) from artifact_metadata where fetched_at > now() - interval '1 minute'".zQuery[Long].map(_.head)
-        }.repeatUntil(_ == 1L).timeout(5.seconds).run
-        assertTrue(stale.map(_.toString) == Seq("1.0"), took < 1.second, refreshed.contains(1L))
+        refreshed     <- ZIO.serviceWithZIO[DataSource] { ds =>
+                           given DataSource = ds
+                           sql"select count(*) from artifact_metadata where fetched_at > now() - interval '1 minute'".zQuery[Long].map(_.head)
+                         }.repeatUntil(_ == 1L).timeout(5.seconds)
+      yield assertTrue(stale.map(_.toString) == Seq("1.0"), took < 1.second, refreshed.contains(1L))
     },
     test("a version the cached row doesn't list refreshes it at once, but not more than every 5 minutes") {
-      defer:
-        val fakes = ZIO.service[Fakes].run
-        clearDb.run
-        fakes.set("repo1")(((_, _) => Response.text(metadata("1.0")))).run
-        MavenCache.versions(ga).run
-        fakes.set("repo1")(((_, _) => Response.text(metadata("1.0", "2.0")))).run
+      for
+        fakes     <- ZIO.service[Fakes]
+        _         <- clearDb
+        _         <- fakes.set("repo1")(((_, _) => Response.text(metadata("1.0"))))
+        _         <- MavenCache.versions(ga)
+        _         <- fakes.set("repo1")(((_, _) => Response.text(metadata("1.0", "2.0"))))
         // Fresh row: no refresh yet.
-        val tooSoon = MavenCache.versionsIncluding(ga, MavenCentral.Version("2.0")).run
-        age(6.minutes).run
-        val refreshed = MavenCache.versionsIncluding(ga, MavenCentral.Version("2.0")).run
+        tooSoon   <- MavenCache.versionsIncluding(ga, MavenCentral.Version("2.0"))
+        _         <- age(6.minutes)
+        refreshed <- MavenCache.versionsIncluding(ga, MavenCentral.Version("2.0"))
+      yield
         assertTrue(!tooSoon.contains(MavenCentral.Version("2.0")), refreshed.contains(MavenCentral.Version("2.0")))
     },
     test("repo1's 'not found' is remembered; GCS's isn't") {
-      defer:
-        val fakes = ZIO.service[Fakes].run
-        clearDb.run
-        fakes.set("repo1")(((_, _) => Response.status(Status.NotFound))).run
-        val first = MavenCache.versions(ga).exit.run
-        fakes.clearSeen.run
-        val second = MavenCache.versions(ga).exit.run
-        val askedAgain = fakes.asked("repo1").run
+      for
+        fakes         <- ZIO.service[Fakes]
+        _             <- clearDb
+        _             <- fakes.set("repo1")(((_, _) => Response.status(Status.NotFound)))
+        first         <- MavenCache.versions(ga).exit
+        _             <- fakes.clearSeen
+        second        <- MavenCache.versions(ga).exit
+        askedAgain    <- fakes.asked("repo1")
         // repo1 down, GCS doesn't have it: unavailable, and nothing remembered.
-        val other = GroupArtifact(GroupId("com.foo"), ArtifactId("new"))
-        fakes.set("repo1")(((_, _) => Response.status(Status.ServiceUnavailable))).run
-        val onFallback = MavenCache.versions(other).exit.run
-        fakes.set("repo1")(((_, _) => Response.text(metadata("0.1")))).run
-        val afterRecovery = MavenCache.versions(other).run
+        other         = GroupArtifact(GroupId("com.foo"), ArtifactId("new"))
+        _             <- fakes.set("repo1")(((_, _) => Response.status(Status.ServiceUnavailable)))
+        onFallback    <- MavenCache.versions(other).exit
+        _             <- fakes.set("repo1")(((_, _) => Response.text(metadata("0.1"))))
+        afterRecovery <- MavenCache.versions(other)
+      yield
         assertTrue(
           failure(first).exists(_.isInstanceOf[MavenCentral.GroupIdOrArtifactIdNotFoundError]),
           failure(second).exists(_.isInstanceOf[MavenCentral.GroupIdOrArtifactIdNotFoundError]),
@@ -156,66 +159,69 @@ object MavenCacheSpec extends ZIOSpecDefault:
         )
     },
     test("Maven Central down: a stale row is still served") {
-      defer:
-        val fakes = ZIO.service[Fakes].run
-        clearDb.run
-        fakes.set("repo1")(((_, _) => Response.text(metadata("1.0")))).run
-        MavenCache.versions(ga).run
-        age(6.minutes).run
-        fakes.set("repo1")(((_, _) => Response.status(Status.ServiceUnavailable))).run
-        fakes.set("gcs")(((_, _) => Response.status(Status.ServiceUnavailable))).run
-        val served = MavenCache.versionsIncluding(ga, MavenCentral.Version("9.9")).run
+      for
+        fakes  <- ZIO.service[Fakes]
+        _      <- clearDb
+        _      <- fakes.set("repo1")(((_, _) => Response.text(metadata("1.0"))))
+        _      <- MavenCache.versions(ga)
+        _      <- age(6.minutes)
+        _      <- fakes.set("repo1")(((_, _) => Response.status(Status.ServiceUnavailable)))
+        _      <- fakes.set("gcs")(((_, _) => Response.status(Status.ServiceUnavailable)))
+        served <- MavenCache.versionsIncluding(ga, MavenCentral.Version("9.9"))
+      yield
         assertTrue(served.map(_.toString) == Seq("1.0"))
     },
     test("listings: cached, and refreshed for an artifact the cached listing doesn't have") {
-      defer:
-        val fakes = ZIO.service[Fakes].run
-        clearDb.run
-        fakes.set("repo1")(listing("bar")).run
-        val first = MavenCache.artifacts(GroupId("com.foo")).run
-        fakes.set("repo1")(listing("bar", "baz")).run
-        val cached = MavenCache.artifacts(GroupId("com.foo")).run
-        age(11.minutes).run
-        val refreshed = MavenCache.artifactsIncluding(GroupId("com.foo"), ArtifactId("baz")).run
+      for
+        fakes     <- ZIO.service[Fakes]
+        _         <- clearDb
+        _         <- fakes.set("repo1")(listing("bar"))
+        first     <- MavenCache.artifacts(GroupId("com.foo"))
+        _         <- fakes.set("repo1")(listing("bar", "baz"))
+        cached    <- MavenCache.artifacts(GroupId("com.foo"))
+        _         <- age(11.minutes)
+        refreshed <- MavenCache.artifactsIncluding(GroupId("com.foo"), ArtifactId("baz"))
+      yield
         assertTrue(first.map(_.toString) == Seq("bar"), cached == first, refreshed.map(_.toString) == Seq("bar", "baz"))
     },
     test("a missing jar is remembered, so the next request doesn't download") {
-      defer:
-        clearDb.run
-        val downloads = Ref.make(0).run
-        val dir       = ZIO.attemptBlockingIO(Files.createTempDirectory("maven-cache-spec").nn.toFile).orDie.run
-        val download: (GroupArtifactVersion, File) => ZIO[Client & MavenCentralRepo, JarCache.DownloadError, JarMeta] =
-          (gav, _) => downloads.update(_ + 1) *> ZIO.fail(NotFoundError(gav.groupId, gav.artifactId, gav.version))
-        val jarCache  = JarCache.make(dir, download).run
-        val misses    = Bulkhead.make(4, 4).run
-        val mavenCache = ZIO.service[MavenCache].run
-        val cache     = Extractor.JavadocCache(jarCache, misses, missing = Some(Extractor.MissingJars(mavenCache, "javadoc")))
-        val gav       = GroupArtifactVersion(ga.groupId, ga.artifactId, MavenCentral.Version("1.0"))
-        val first     = cache.get(gav).exit.run
-        val second    = cache.get(gav).exit.run
-        val count     = downloads.get.run
-        assertTrue(
+      val gav = GroupArtifactVersion(ga.groupId, ga.artifactId, MavenCentral.Version("1.0"))
+      def download(downloads: Ref[Int]): (GroupArtifactVersion, File) => ZIO[Client & MavenCentralRepo, JarCache.DownloadError, JarMeta] =
+        (gav, _) => downloads.update(_ + 1) *> ZIO.fail(NotFoundError(gav.groupId, gav.artifactId, gav.version))
+      for
+        _          <- clearDb
+        downloads  <- Ref.make(0)
+        dir        <- ZIO.attemptBlockingIO(Files.createTempDirectory("maven-cache-spec").nn.toFile).orDie
+        jarCache   <- JarCache.make(dir, download(downloads))
+        misses     <- Bulkhead.make(4, 4)
+        mavenCache <- ZIO.service[MavenCache]
+        cache      = Extractor.JavadocCache(jarCache, misses, missing = Some(Extractor.MissingJars(mavenCache, "javadoc")))
+        first      <- cache.get(gav).exit
+        second     <- cache.get(gav).exit
+        count      <- downloads.get
+      yield assertTrue(
           failure(first).exists(_.isInstanceOf[NotFoundError]),
           failure(second).exists(_.isInstanceOf[NotFoundError]),
           count == 1,
         )
     },
     test("prune drops rows not read in 30 days and expired 'not found's") {
-      defer:
-        val fakes = ZIO.service[Fakes].run
-        clearDb.run
-        fakes.set("repo1")(((_, _) => Response.text(metadata("1.0")))).run
-        MavenCache.versions(ga).run
-        ZIO.serviceWithZIO[DataSource] { ds =>
+      for
+        fakes  <- ZIO.service[Fakes]
+        _      <- clearDb
+        _      <- fakes.set("repo1")(((_, _) => Response.text(metadata("1.0"))))
+        _      <- MavenCache.versions(ga)
+        _      <- ZIO.serviceWithZIO[DataSource] { ds =>
           given DataSource = ds
           sql"update artifact_metadata set accessed_at = now() - interval '31 days'".zUpdate *>
             sql"insert into not_found (kind, key, expires_at) values ('artifact', 'x:y', now() - interval '1 second')".zUpdate
-        }.run
-        MavenCache.prune.run
-        val counts = ZIO.serviceWithZIO[DataSource] { ds =>
+        }
+        _      <- MavenCache.prune
+        counts <- ZIO.serviceWithZIO[DataSource] { ds =>
           given DataSource = ds
           sql"select count(*) from artifact_metadata".zQuery[Long] <*> sql"select count(*) from not_found".zQuery[Long]
-        }.run
+        }
+      yield
         assertTrue(counts._1.head == 0L, counts._2.head == 0L)
     },
   ).provide(

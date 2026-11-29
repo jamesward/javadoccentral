@@ -5,7 +5,6 @@ import io.modelcontextprotocol.client.McpClient
 import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTransport
 import io.modelcontextprotocol.spec.McpSchema as JMcpSchema
 import zio.*
-import zio.direct.*
 import zio.http.*
 import zio.json.*
 import zio.json.ast.Json
@@ -97,7 +96,7 @@ object KotlinLibsSpec extends ZIOSpecDefault:
   /** The last okio-jvm with docs: 3.0.0-3.16.0 publish dokka's markdown (GFM) output, not HTML. */
   private val okioDokka = gav("com.squareup.okio", "okio-jvm", "3.16.0")
 
-  // --- helpers (kept out of `defer`: zio-direct rejects mutable collections inside it) ---
+  // --- helpers ---
 
   private val ff = Header.Custom("X-Forwarded-For", "192.168.1.101")
 
@@ -183,10 +182,11 @@ object KotlinLibsSpec extends ZIOSpecDefault:
           case JavadocJar.Missing =>
             assertZIO(Extractor.javadocContents(lib.gav).exit)(failsWithA[NotFoundError])
           case JavadocJar.Empty =>
-            defer:
-              val handle   = Extractor.javadocJar(lib.gav).run
-              val html     = handle.filterEntryNames(_.endsWith(".html")).run
-              val contents = Extractor.javadocContents(lib.gav).run
+            for
+              handle   <- Extractor.javadocJar(lib.gav)
+              html     <- handle.filterEntryNames(_.endsWith(".html"))
+              contents <- Extractor.javadocContents(lib.gav)
+            yield
               assertTrue(html.isEmpty, contents.isEmpty)
       @@ MavenCentralRetry.aspect,
 
@@ -207,9 +207,10 @@ object KotlinLibsSpec extends ZIOSpecDefault:
       @@ MavenCentralRetry.aspect,
 
       test("sources: Kotlin files laid out by source set, with sizes"):
-        defer:
-          val files = Extractor.sourceContents(lib.gav).run
-          val paths = files.map(_.link)
+        for
+          files <- Extractor.sourceContents(lib.gav)
+          paths = files.map(_.link)
+        yield
           assertTrue(
             files.exists(f => f.link == lib.sourceFile && f.sizeBytes.exists(_ > 0)),
             paths.exists(_.startsWith(lib.sourceRoot)),
@@ -219,10 +220,11 @@ object KotlinLibsSpec extends ZIOSpecDefault:
       @@ MavenCentralRetry.aspect,
 
       test("sources: a file reads back and grep finds its declaration"):
-        defer:
-          val text     = Extractor.sourceFileContents(lib.gav, lib.sourceFile).run
-          val selected = Extractor.selectLines(lib.sourceFile, text, None, None, Some(java.util.regex.Pattern.quote(lib.declaration).nn))
-          val lines    = selected.toOption.map(numberedLines).getOrElse(Nil)
+        for
+          text     <- Extractor.sourceFileContents(lib.gav, lib.sourceFile)
+          selected = Extractor.selectLines(lib.sourceFile, text, None, None, Some(java.util.regex.Pattern.quote(lib.declaration).nn))
+          lines    = selected.toOption.map(numberedLines).getOrElse(Nil)
+        yield
           assertTrue(
             text.contains(lib.declaration),
             hasPackage(text),
@@ -234,20 +236,20 @@ object KotlinLibsSpec extends ZIOSpecDefault:
 
   private def restApiTests(lib: Lib) =
     test(s"REST API - ${lib.label}"):
-      defer:
-        val expectedLatest = Extractor.latest(lib.gav.noVersion).run
-        val (latest, latestBody) = get(URL(Path.root / "api" / "latest-version", queryParams = QueryParams(
+      for
+        expectedLatest         <- Extractor.latest(lib.gav.noVersion)
+        (latest, latestBody)   <- get(URL(Path.root / "api" / "latest-version", queryParams = QueryParams(
           "groupId" -> lib.gav.groupId.toString, "artifactId" -> lib.gav.artifactId.toString,
-        ))).run
-        val (symbols, symbolsBody) = get(apiUrl("list-javadoc-symbols", lib)).run
-        val (index, indexBody)     = get(apiUrl("javadoc-index", lib)).run
-        val (page, pageBody)       = get(apiUrl("javadoc-symbol", lib, "link" -> "index.html")).run
-        val (files, filesBody)     = get(apiUrl("list-source-files", lib)).run
-        val (source, sourceBody)   = get(apiUrl("source-file", lib, "link" -> lib.sourceFile)).run
-        val (grep, grepBody)       = get(apiUrl("source-file", lib, "link" -> lib.sourceFile, "grep" -> lib.declaration)).run
-        val (range, rangeBody)     = get(apiUrl("source-file", lib, "link" -> lib.sourceFile, "startLine" -> "1", "endLine" -> "5")).run
+        )))
+        (symbols, symbolsBody) <- get(apiUrl("list-javadoc-symbols", lib))
+        (index, indexBody)     <- get(apiUrl("javadoc-index", lib))
+        (page, pageBody)       <- get(apiUrl("javadoc-symbol", lib, "link" -> "index.html"))
+        (files, filesBody)     <- get(apiUrl("list-source-files", lib))
+        (source, sourceBody)   <- get(apiUrl("source-file", lib, "link" -> lib.sourceFile))
+        (grep, grepBody)       <- get(apiUrl("source-file", lib, "link" -> lib.sourceFile, "grep" -> lib.declaration))
+        (range, rangeBody)     <- get(apiUrl("source-file", lib, "link" -> lib.sourceFile, "startLine" -> "1", "endLine" -> "5"))
 
-        val javadocAnswered = lib.javadoc match
+        javadocAnswered        = lib.javadoc match
           // The listing says there is no javadoc jar and points at the sources tools.
           case JavadocJar.Missing =>
             symbols.status == Status.NotFound && symbolsBody.contains("list_source_files") &&
@@ -259,6 +261,7 @@ object KotlinLibsSpec extends ZIOSpecDefault:
               index.status == Status.NotFound && indexBody.contains("is empty") && indexBody.contains("list_source_files") &&
               page.status == Status.NotFound && pageBody.contains("is empty") && !pageBody.contains("Pass a `link`")
 
+      yield
         assertTrue(
           latest.status == Status.Ok,
           latestBody == s"\"$expectedLatest\"",
@@ -277,15 +280,15 @@ object KotlinLibsSpec extends ZIOSpecDefault:
 
   private def browseTests(lib: Lib) =
     test(s"browse pages - ${lib.label}"):
-      defer:
-        val expectedLatest = Extractor.latest(lib.gav.noVersion).run
-        val (latest, _)        = get(URL(Path.root / lib.gav.groupId.toString / lib.gav.artifactId.toString / "latest")).run
-        val (artifact, _)      = get(URL(Path.root / lib.gav.groupId.toString / lib.gav.artifactId.toString)).run
-        val (version, html)    = get(URL(versionPath(lib))).run
-        val (llms, llmsBody)   = get(URL(Path.root / "llms" / lib.gav.groupId.toString / lib.gav.artifactId.toString / lib.gav.version.toString)).run
-        val (indexHtml, _)     = get(URL(versionPath(lib) / "index.html")).run
+      for
+        expectedLatest   <- Extractor.latest(lib.gav.noVersion)
+        (latest, _)      <- get(URL(Path.root / lib.gav.groupId.toString / lib.gav.artifactId.toString / "latest"))
+        (artifact, _)    <- get(URL(Path.root / lib.gav.groupId.toString / lib.gav.artifactId.toString))
+        (version, html)  <- get(URL(versionPath(lib)))
+        (llms, llmsBody) <- get(URL(Path.root / "llms" / lib.gav.groupId.toString / lib.gav.artifactId.toString / lib.gav.version.toString))
+        (indexHtml, _)   <- get(URL(versionPath(lib) / "index.html"))
 
-        val versionAnswered = lib.javadoc match
+        versionAnswered  = lib.javadoc match
           // No javadoc jar: the "no javadoc" page, listing the versions that exist.
           case JavadocJar.Missing => version.status == Status.NotFound && html.contains(lib.gav.version.toString)
           // An empty jar: the page says so and links to the sources, not an empty file list.
@@ -293,18 +296,19 @@ object KotlinLibsSpec extends ZIOSpecDefault:
             version.status == Status.Ok && html.contains("is empty") && !html.contains("does not contain an index.html") &&
               html.contains(s"/api/list-source-files?groupId=${lib.gav.groupId}")
 
-        val indexAnswered = lib.javadoc match
+        indexAnswered    = lib.javadoc match
           // No javadoc jar: back to the version page, which explains.
           case JavadocJar.Missing =>
             indexHtml.status.isRedirection && indexHtml.headers.get(Header.Location).exists(_.url.path == versionPath(lib))
           case JavadocJar.Empty => indexHtml.status == Status.NotFound
 
-        val llmsAnswered = lib.javadoc match
+        llmsAnswered     = lib.javadoc match
           case JavadocJar.Missing => llms.status == Status.NotFound
           case JavadocJar.Empty   =>
             llms.status == Status.Ok && llmsBody.contains(s"# ${lib.gav.groupId}:${lib.gav.artifactId} ${lib.gav.version}") &&
               llmsBody.contains("documents no symbols") && llmsBody.contains("list_source_files")
 
+      yield
         assertTrue(
           latest.status.isRedirection,
           latest.headers.get(Header.Location).exists(_.url.path == Path.root / lib.gav.groupId.toString / lib.gav.artifactId.toString / expectedLatest.toString),
@@ -318,8 +322,8 @@ object KotlinLibsSpec extends ZIOSpecDefault:
   private def mcpTests(lib: Lib) =
     test(s"MCP tools - ${lib.label}"):
       for
-        port <- Server.install(Web.appWithMiddleware)
-        results <- withMcpClient(port): client =>
+        port           <- Server.install(Web.appWithMiddleware)
+        results        <- withMcpClient(port): client =>
           (
             callTool(client, "get_latest_version", java.util.Map.of[String, Object]("groupId", lib.gav.groupId.toString, "artifactId", lib.gav.artifactId.toString)),
             callTool(client, "list_javadoc_symbols", gavArgs(lib)),
@@ -384,12 +388,13 @@ object KotlinLibsSpec extends ZIOSpecDefault:
         )
       ,
       test("Extractor: symbols from okio-jvm 3.16.0, each linking to a page in the jar"):
-        defer:
-          val handle   = Extractor.javadocJar(okioDokka).run
-          val contents = Extractor.javadocContents(okioDokka).run
-          val missing  = ZIO.filter(contents.toList)(c => handle.hasEntry(c.link).map(!_)).run
-          val fqns     = contents.map(_.fqn)
-          val hasIndexHtml = handle.hasEntry("index.html").run
+        for
+          handle       <- Extractor.javadocJar(okioDokka)
+          contents     <- Extractor.javadocContents(okioDokka)
+          missing      <- ZIO.filter(contents.toList)(c => handle.hasEntry(c.link).map(!_))
+          fqns         = contents.map(_.fqn)
+          hasIndexHtml <- handle.hasEntry("index.html")
+        yield
           assertTrue(
             !hasIndexHtml,
             contents.exists(c => c.fqn == "okio.Buffer" && c.link == "okio/okio/-buffer/index.md"),
@@ -402,18 +407,20 @@ object KotlinLibsSpec extends ZIOSpecDefault:
       @@ MavenCentralRetry.aspect,
 
       test("Extractor: okio 3.0.0 (the KMP root module) lists its symbols too"):
-        defer:
-          val contents = Extractor.javadocContents(gav("com.squareup.okio", "okio", "3.0.0")).run
+        for
+          contents <- Extractor.javadocContents(gav("com.squareup.okio", "okio", "3.0.0"))
+        yield
           assertTrue(contents.exists(c => c.fqn == "okio.Buffer" && c.link == "okio/okio/-buffer/index.md"))
       @@ MavenCentralRetry.aspect,
 
       test("REST API: index, filtered symbols, a page with jar-path links, and symbol search"):
         val dokka = okio.copy(gav = okioDokka)
-        defer:
-          val (index, indexBody)     = get(apiUrl("javadoc-index", dokka)).run
-          val (symbols, symbolsBody) = get(apiUrl("list-javadoc-symbols", dokka, "filter" -> "UnsafeCursor")).run
-          val (page, pageBody)       = get(apiUrl("javadoc-symbol", dokka, "link" -> "okio/okio/-buffer/index.md")).run
-          val (found, foundBody)     = get(URL(Path.root / "api" / "symbol-to-artifact", queryParams = QueryParams("query" -> "okio.Buffer.UnsafeCursor"))).run
+        for
+          (index, indexBody)     <- get(apiUrl("javadoc-index", dokka))
+          (symbols, symbolsBody) <- get(apiUrl("list-javadoc-symbols", dokka, "filter" -> "UnsafeCursor"))
+          (page, pageBody)       <- get(apiUrl("javadoc-symbol", dokka, "link" -> "okio/okio/-buffer/index.md"))
+          (found, foundBody)     <- get(URL(Path.root / "api" / "symbol-to-artifact", queryParams = QueryParams("query" -> "okio.Buffer.UnsafeCursor")))
+        yield
           assertTrue(
             index.status == Status.Ok,
             indexBody.contains("](okio/okio/index.md)"),
@@ -432,7 +439,7 @@ object KotlinLibsSpec extends ZIOSpecDefault:
       test("MCP: list_javadoc_symbols feeds get_javadoc_symbol"):
         val dokka = okio.copy(gav = okioDokka)
         for
-          port <- Server.install(Web.appWithMiddleware)
+          port    <- Server.install(Web.appWithMiddleware)
           results <- withMcpClient(port): client =>
             val symbols = callTool(client, "list_javadoc_symbols", gavArgs(dokka, "filter" -> "okio.Buffer UnsafeCursor"))
             val link    = "\"link\"\\s*:\\s*\"([^\"]+)\"".r.findFirstMatchIn(resultText(symbols)).map(_.group(1)).getOrElse("")
@@ -451,10 +458,11 @@ object KotlinLibsSpec extends ZIOSpecDefault:
 
       test("browse: the version page lists the markdown pages, served as text/markdown; /llms lists symbols"):
         val okio316 = versionPath(okio.copy(gav = okioDokka))
-        defer:
-          val (version, html) = get(URL(okio316)).run
-          val (page, md)      = get(URL(okio316 / "okio" / "okio" / "-buffer" / "index.md")).run
-          val (llms, llmsMd)  = get(URL(Path.root / "llms" / "com.squareup.okio" / "okio-jvm" / "3.16.0")).run
+        for
+          (version, html) <- get(URL(okio316))
+          (page, md)      <- get(URL(okio316 / "okio" / "okio" / "-buffer" / "index.md"))
+          (llms, llmsMd)  <- get(URL(Path.root / "llms" / "com.squareup.okio" / "okio-jvm" / "3.16.0"))
+        yield
           assertTrue(
             version.status == Status.Ok,
             html.contains("okio/okio/-buffer/index.md"),

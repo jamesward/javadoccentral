@@ -4,7 +4,6 @@ import com.jamesward.zio_mavencentral.MavenCentral
 import com.jamesward.zio_mavencentral.MavenCentral.*
 import nl.vroste.rezilience.Bulkhead
 import zio.*
-import zio.direct.*
 import zio.http.*
 import zio.test.*
 
@@ -33,15 +32,15 @@ object JarBusySpec extends ZIOSpecDefault:
   /** A javadoc cache whose single fetch slot (no queue) is held by `slow` until `release` completes. */
   private def cacheLayer(release: Promise[Nothing, Unit]): ZLayer[Any, Nothing, Extractor.JavadocCache] =
     ZLayer.scoped:
-      defer:
-        val dir = ZIO.attemptBlockingIO(Files.createTempDirectory("jar-busy-spec").nn.toFile).orDie.run
-        val download: (GroupArtifactVersion, File) => ZIO[Client & MavenCentralRepo, JarCache.DownloadError, JarMeta] =
-          (g, target) =>
-            val wait = if g.artifactId.toString == "slow" then release.await else ZIO.unit
-            (wait *> ZIO.attemptBlockingIO(writeJar(target)).orDie).as(JarMeta(None, None))
-        val cache  = JarCache.make(dir, download, label = "javadoc").run
-        val misses = Bulkhead.make(maxInFlightCalls = 1, maxQueueing = 0).run
-        Extractor.JavadocCache(cache, misses)
+      val download: (GroupArtifactVersion, File) => ZIO[Client & MavenCentralRepo, JarCache.DownloadError, JarMeta] =
+        (g, target) =>
+          val wait = if g.artifactId.toString == "slow" then release.await else ZIO.unit
+          (wait *> ZIO.attemptBlockingIO(writeJar(target)).orDie).as(JarMeta(None, None))
+      for
+        dir    <- ZIO.attemptBlockingIO(Files.createTempDirectory("jar-busy-spec").nn.toFile).orDie
+        cache  <- JarCache.make(dir, download, label = "javadoc")
+        misses <- Bulkhead.make(maxInFlightCalls = 1, maxQueueing = 0)
+      yield Extractor.JavadocCache(cache, misses)
 
   private def get(path: Path): ZIO[Scope & Guard & MavenCache & SourceDocsStore & Extractor.JavadocCache & Extractor.SourcesCache & Extractor.LatestCache & Client & MavenCentralRepo & SymbolIndex & SymbolSearch.HerokuInference & SymbolSearch.SymbolSearchGuard, Nothing, (Response, String)] =
     Web.appWithMiddleware.runZIO(Request.get(URL(path)).addHeader(ip)).flatMap(r => r.body.asString.orDie.map(r -> _))
@@ -49,21 +48,22 @@ object JarBusySpec extends ZIOSpecDefault:
 
   def spec = suite("JarBusy")(
     test("a full bulkhead answers a fast, honest 503, logs it and counts it") {
-      defer:
-        val cache = ZIO.service[Extractor.JavadocCache].run
+      for
+        cache                                <- ZIO.service[Extractor.JavadocCache]
         // Hold the only fetch slot.
-        val holder = cache.get(gav("com.example", "slow", "1.0")).fork.run
-        cache.misses.metrics.repeatUntil(_.inFlight == 1).run
-        val (took, (versionPage, versionBody)) = get(Path.root / "com.example" / "other" / "1.0").timed.run
-        val (file, fileBody) = get(Path.root / "com.example" / "other" / "1.0" / "index.html").run
-        val (apiResp, apiBody) = Web.appWithMiddleware.runZIO(
-          Request.get(URL(Path.root / "api" / "javadoc-index", queryParams = QueryParams("groupId" -> "com.example", "artifactId" -> "other", "version" -> "1.0"))).addHeader(ip)
-        ).flatMap(r => r.body.asString.orDie.map(r -> _)).run
-        val counted = cache.busy.sum()
-        val logs    = ZTestLogger.logOutput.run
+        holder                               <- cache.get(gav("com.example", "slow", "1.0")).fork
+        _                                    <- cache.misses.metrics.repeatUntil(_.inFlight == 1)
+        (took, (versionPage, versionBody))   <- get(Path.root / "com.example" / "other" / "1.0").timed
+        (file, fileBody)                     <- get(Path.root / "com.example" / "other" / "1.0" / "index.html")
+        (apiResp, apiBody)                   <- Web.appWithMiddleware.runZIO(
+                                                  Request.get(URL(Path.root / "api" / "javadoc-index", queryParams = QueryParams("groupId" -> "com.example", "artifactId" -> "other", "version" -> "1.0"))).addHeader(ip)
+                                                ).flatMap(r => r.body.asString.orDie.map(r -> _))
+        counted                               = cache.busy.sum()
+        logs                                 <- ZTestLogger.logOutput
+        _                                    <- holder.interrupt
+      yield
         val busyLogs = logs.filter(_.message() == "Jar fetch busy")
-        val errors  = logs.filter(_.logLevel.syslog == LogLevel.Error.syslog)
-        holder.interrupt.run
+        val errors   = logs.filter(_.logLevel.syslog == LogLevel.Error.syslog)
         assertTrue(
           versionPage.status.code == 503,
           versionPage.header(Header.RetryAfter).isDefined,

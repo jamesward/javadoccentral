@@ -1,7 +1,6 @@
 import com.dimafeng.testcontainers.PostgreSQLContainer
 import org.testcontainers.utility.DockerImageName
 import zio.*
-import zio.direct.*
 
 import java.sql.DriverManager
 import java.util.UUID
@@ -57,9 +56,9 @@ object PostgresContainer:
   /** A freshly migrated, empty database for one spec (or dev server), dropped when its scope closes. */
   val freshDatabase: ZLayer[Any, Throwable, DataSource] =
     ZLayer.scoped:
-      defer:
-        ZIO.attemptBlocking(templateReady).run
-        val db = ZIO.acquireRelease(ZIO.attemptBlocking(createFromTemplate())): name =>
-          ZIO.attemptBlocking(admin(s"""DROP DATABASE IF EXISTS "$name" WITH (FORCE)""")).ignoreLogged
-        .run
-        Db.dataSourceLayer(jdbc(db), s"test-$db", 3).build.run.get[DataSource]
+      for
+        _   <- ZIO.attemptBlocking(templateReady)
+        db  <- ZIO.acquireRelease(ZIO.attemptBlocking(createFromTemplate())): name =>
+                 ZIO.attemptBlocking(admin(s"""DROP DATABASE IF EXISTS "$name" WITH (FORCE)""")).ignoreLogged
+        env <- Db.dataSourceLayer(jdbc(db), s"test-$db", 3).build
+      yield env.get[DataSource]

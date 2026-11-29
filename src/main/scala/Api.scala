@@ -1,7 +1,6 @@
 import com.jamesward.zio_mavencentral.MavenCentral.{GroupId, ArtifactId, Version, GroupArtifact, GroupArtifactVersion}
 import com.jamesward.zio_mavencentral.MavenCentralSchemas.given
 import zio.*
-import zio.direct.*
 import zio.http.{Version as _, *}
 import zio.http.codec.Doc
 import zio.http.codec.PathCodec.path
@@ -120,19 +119,13 @@ object Api:
     indexEndpoint.implement: (input: (GroupId, ArtifactId, Version)) =>
       val (g, a, v) = input
       val gav = GroupArtifactVersion(g, a, v)
-      ZIO.scoped(defer:
-        SymbolSearch.indexJavadocContents(gav).run
-        ApiDocs.index(gav).run
-      ).mapError(apiError(ErrorMessages.entry(Jar.Javadoc)))
+      ZIO.scoped(SymbolSearch.indexJavadocContents(gav) *> ApiDocs.index(gav)).mapError(apiError(ErrorMessages.entry(Jar.Javadoc)))
 
   private val listJavadocSymbolsRoute =
     listJavadocSymbolsEndpoint.implement: (input: (GroupId, ArtifactId, Version, Option[String])) =>
       val (g, a, v, filter) = input
       val gav = GroupArtifactVersion(g, a, v)
-      ZIO.scoped(defer:
-        SymbolSearch.indexJavadocContents(gav).run
-        Extractor.filterContents(ApiDocs.contents(gav).run, filter)
-      ).mapError(apiError(ErrorMessages.jar(Jar.Javadoc)))
+      ZIO.scoped(SymbolSearch.indexJavadocContents(gav) *> ApiDocs.contents(gav).map(Extractor.filterContents(_, filter))).mapError(apiError(ErrorMessages.jar(Jar.Javadoc)))
 
   private val javadocSymbolRoute =
     javadocSymbolEndpoint.implement: (input: (GroupId, ArtifactId, Version, String)) =>

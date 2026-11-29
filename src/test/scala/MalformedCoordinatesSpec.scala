@@ -1,7 +1,6 @@
 import com.jamesward.zio_http_guard.guard.Guard
 import com.jamesward.zio_mavencentral.MavenCentral
 import zio.*
-import zio.direct.*
 import zio.http.*
 import zio.test.*
 
@@ -43,12 +42,12 @@ object MalformedCoordinatesSpec extends ZIOSpecDefault:
   def spec = suite("MalformedCoordinates")(
     malformed.map: (label, bad) =>
       test(s"$label: no surface answers 5xx") {
-        defer:
-          val results = ZIO.foreach(requests(bad)): (name, request) =>
-            Web.appWithMiddleware.runZIO(request).flatMap(r => r.body.asString.map(b => (name, r.status.code, b.take(160))))
-          .run
-          ZIO.foreachDiscard(results)((name, status, body) => ZIO.logInfo(s"malformed $label: $name -> $status $body")).run
-          val logs   = ZTestLogger.logOutput.run
+        for
+          results <- ZIO.foreach(requests(bad)): (name, request) =>
+                       Web.appWithMiddleware.runZIO(request).flatMap(r => r.body.asString.map(b => (name, r.status.code, b.take(160))))
+          _       <- ZIO.foreachDiscard(results)((name, status, body) => ZIO.logInfo(s"malformed $label: $name -> $status $body"))
+          logs    <- ZTestLogger.logOutput
+        yield
           val errors = logs.filter(_.logLevel.syslog == LogLevel.Error.syslog).map(_.message())
           val served = logs.count(_.message() == "Http request served")
           assertTrue(results.forall((_, status, _) => status < 500), served > 0, errors.isEmpty)

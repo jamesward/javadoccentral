@@ -1,6 +1,5 @@
 import com.jamesward.zio_mavencentral.MavenCentral.{ArtifactId, GroupArtifactVersion, GroupId, Version}
 import zio.*
-import zio.direct.*
 
 import java.nio.file.{Files, Path}
 import javax.sql.DataSource
@@ -38,19 +37,21 @@ object SymbolIndexBackfill extends ZIOAppDefault:
     .flatMap(url => ZIO.fromEither(Db.parse(url)).mapError(e => RuntimeException(s"DATABASE_URL: $e")))
 
   private def backfill(exportDir: Path): ZIO[SymbolIndex & DataSource, Throwable, Unit] =
-    defer:
-      val migrations = ZIO.serviceWithZIO[DataSource](FlywayMigrate.migrate).run
-      val symbols = rows(exportDir.resolve("symbols.tsv")).run
-      val versions = rows(exportDir.resolve("gavcache.tsv")).run.toMap
-      val byGa = symbols.groupMap(_._2)(_._1)
-      val gavs = byGa.toList.flatMap((ga, fqns) => versions.get(ga).flatMap(toGav(ga, _)).map(_ -> fqns.toSet))
-      Console.printLine(s"migrations applied: $migrations; ${symbols.size} rows, ${byGa.size} artifacts, ${gavs.size} with a version").run
-      val (duration, written) = ZIO.foreachPar(gavs)((gav, fqns) => SymbolIndex.replace(gav, fqns)).withParallelism(4).timed.run
-      Console.printLine(s"written ${written.count(identity)}, kept newer ${written.count(!_)}, in ${duration.toSeconds}s").run
+    for
+      migrations          <- ZIO.serviceWithZIO[DataSource](FlywayMigrate.migrate)
+      symbols             <- rows(exportDir.resolve("symbols.tsv"))
+      versions            <- rows(exportDir.resolve("gavcache.tsv")).map(_.toMap)
+      byGa                 = symbols.groupMap(_._2)(_._1)
+      gavs                 = byGa.toList.flatMap((ga, fqns) => versions.get(ga).flatMap(toGav(ga, _)).map(_ -> fqns.toSet))
+      _                   <- Console.printLine(s"migrations applied: $migrations; ${symbols.size} rows, ${byGa.size} artifacts, ${gavs.size} with a version")
+      (duration, written) <- ZIO.foreachPar(gavs)((gav, fqns) => SymbolIndex.replace(gav, fqns)).withParallelism(4).timed
+      _                   <- Console.printLine(s"written ${written.count(identity)}, kept newer ${written.count(!_)}, in ${duration.toSeconds}s")
+    yield ()
 
   def run =
-    defer:
-      val args = getArgs.run
-      val exportDir = Path.of(args.headOption.getOrElse("target/redis-export"))
-      val jdbc = (if args.contains("heroku") then herokuDatabaseUrl else Db.jdbcFromEnv).run
-      backfill(exportDir).provide(Db.dataSourceLayer(jdbc, "backfill", 5), SymbolIndex.layer).run
+    for
+      args      <- getArgs
+      exportDir  = Path.of(args.headOption.getOrElse("target/redis-export"))
+      jdbc      <- if args.contains("heroku") then herokuDatabaseUrl else Db.jdbcFromEnv
+      _         <- backfill(exportDir).provide(Db.dataSourceLayer(jdbc, "backfill", 5), SymbolIndex.layer)
+    yield ()

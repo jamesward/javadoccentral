@@ -77,7 +77,6 @@ libraryDependencies ++= Seq(
   // library logs (Netty, the Postgres driver, HikariCP, Flyway, jsoup, ...) route through ZIO's logger
   // and pick up the JSON (prod) / text (dev) format from `AppLogging`.
   "dev.zio" %% "zio-logging-slf4j2-bridge" % "2.5.5",
-  "dev.zio" %% "zio-direct"            % "1.0.0-RC7",
   // Keep zio-schema / zio-json binary compatible with zio-http-mcp and
   // zio-mavencentral (both built against zio-schema 1.9.2).
   "dev.zio" %% "zio-schema-json"       % "1.9.2",
@@ -99,9 +98,11 @@ libraryDependencies ++= Seq(
   // Source-derived docs when a library publishes no (or an empty) javadoc jar
   // (`SourceDocs`). Parsers only: neither compiles, resolves or runs the code.
   "com.github.javaparser" % "javaparser-core" % "3.28.2",
-  // The 2.13 build: zio-direct (via quill-util) already brings scalameta_2.13 for
-  // scalafmt, and _3 and _2.13 builds of one library can't share a classpath.
-  // Its sourcecode_2.13 is left out for the sourcecode_3 already here, as quill-util does.
+  // The 2.13 build: zio-mavencentral and zio-http-guard still depend on zio-direct,
+  // whose quill-util → scalafmt brings scalameta_2.13, and _3 and _2.13 builds of one
+  // library can't share a classpath. Its sourcecode_2.13 is left out for the
+  // sourcecode_3 already here, as quill-util does. Use `%% "parsers"` once those
+  // libraries drop zio-direct.
   ("org.scalameta" %% "scalameta" % "4.17.4").cross(CrossVersion.for3Use2_13)
     .excludeAll(ExclusionRule("com.lihaoyi", "sourcecode_2.13")),
 

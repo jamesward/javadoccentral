@@ -3,7 +3,6 @@ import com.jamesward.zio_mavencentral.JarCache
 import com.jamesward.zio_mavencentral.{GavCacheMiddleware, MavenCentral}
 import com.jamesward.zio_mavencentral.MavenCentral.MavenCentralRepo
 import zio.*
-import zio.direct.*
 import zio.durationInt
 import zio.http.*
 import zio.http.Header.Accept
@@ -298,9 +297,7 @@ object Web:
 
     if acceptsMarkdown(request) then
       Handler.fromResponseZIO:
-        defer:
-          val contents = ApiDocs.contents(groupArtifactVersion).run
-          markdownResponse(symbolsMarkdown(groupArtifactVersion, contents))
+        ApiDocs.contents(groupArtifactVersion).map(contents => markdownResponse(symbolsMarkdown(groupArtifactVersion, contents)))
         .catchAll:
           case _: JarCache.UpstreamUnavailableError =>
             ZIO.succeed(upstreamUnavailable)
@@ -326,8 +323,7 @@ object Web:
                 Response.notFound(groupArtifactVersion.noVersion.toPath.toString)
       else
         Handler.fromResponseZIO:
-          defer:
-            val contents = ApiDocs.contents(groupArtifactVersion).run
+          ApiDocs.contents(groupArtifactVersion).map: contents =>
             import zio.json.*
             Response.json(contents.toJson)
           .catchAll:
@@ -393,9 +389,7 @@ object Web:
     // todo: reduce duplication on error handling
     if acceptsMarkdown(request) && file.toString.endsWith(".html") then
       Handler.fromResponseZIO:
-        defer:
-          val content = Extractor.javadocSymbolContents(groupArtifactVersion, file.toString, Extractor.LinkBase.Page).run
-          markdownResponse(content)
+        Extractor.javadocSymbolContents(groupArtifactVersion, file.toString, Extractor.LinkBase.Page).map(markdownResponse)
         .catchAll:
           case _: JarCache.UpstreamUnavailableError =>
             ZIO.succeed(upstreamUnavailable)
@@ -850,10 +844,7 @@ object Web:
   def llmsVersion(gId: MavenCentral.GroupId, aId: MavenCentral.ArtifactId, ver: MavenCentral.Version, @unused request: Request): Handler[Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolIndex, Nothing, (MavenCentral.GroupId, MavenCentral.ArtifactId, MavenCentral.Version, Request), Response] =
     val groupArtifactVersion = MavenCentral.GroupArtifactVersion(gId, aId, ver)
     Handler.fromResponseZIO:
-      ZIO.scoped:
-        defer:
-          val contents = ApiDocs.contents(groupArtifactVersion).run
-          Response.text(symbolsMarkdown(groupArtifactVersion, contents) + "\n")
+      ApiDocs.contents(groupArtifactVersion).map(contents => Response.text(symbolsMarkdown(groupArtifactVersion, contents) + "\n"))
       .catchAll:
         case _: JarCache.UpstreamUnavailableError =>
           ZIO.succeed(upstreamUnavailable)

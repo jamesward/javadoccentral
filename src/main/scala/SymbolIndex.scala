@@ -5,7 +5,6 @@ import com.augustnagro.magnum.ziomagnum.*
 import com.jamesward.zio_mavencentral.MavenCentral
 import com.jamesward.zio_mavencentral.MavenCentral.{ArtifactId, GroupArtifact, GroupArtifactVersion, GroupId, Version}
 import zio.*
-import zio.direct.*
 
 import javax.sql.DataSource
 
@@ -63,19 +62,20 @@ object SymbolIndex:
     val groupId = gav.groupId.toString
     val artifactId = gav.artifactId.toString
     val version = gav.version.toString
-    defer:
-      // Row lock: concurrent replaces of one artifact (two dynos, or the backfill) serialize here.
-      val indexed = sql"""select indexed_version from artifact
-                          where group_id = $groupId and artifact_id = $artifactId for update"""
-        .zQuery[String].run.headOption.map(Version(_))
-      if !supersedes(gav.version, indexed) then false
-      else
-        val id = sql"""insert into artifact (group_id, artifact_id, indexed_version) values ($groupId, $artifactId, $version)
-                       on conflict (group_id, artifact_id) do update set indexed_version = excluded.indexed_version, indexed_at = now()
-                       returning id""".zQuery[Int].run.head
-        sql"delete from symbol where artifact_id = $id".zUpdate.run
-        sql"insert into symbol (artifact_id, fqn) select $id, unnest($fqns::text[])".zUpdate.run
-        true
+    // Row lock: concurrent replaces of one artifact (two dynos, or the backfill) serialize here.
+    sql"""select indexed_version from artifact
+          where group_id = $groupId and artifact_id = $artifactId for update"""
+      .zQuery[String].map(_.headOption.map(Version(_)))
+      .flatMap: indexed =>
+        if !supersedes(gav.version, indexed) then ZIO.succeed(false)
+        else
+          for
+            id <- sql"""insert into artifact (group_id, artifact_id, indexed_version) values ($groupId, $artifactId, $version)
+                        on conflict (group_id, artifact_id) do update set indexed_version = excluded.indexed_version, indexed_at = now()
+                        returning id""".zQuery[Int].map(_.head)
+            _  <- sql"delete from symbol where artifact_id = $id".zUpdate
+            _  <- sql"insert into symbol (artifact_id, fqn) select $id, unnest($fqns::text[])".zUpdate
+          yield true
 
   private def artifacts(frag: Frag): ZIO[SymbolIndex, Throwable, Set[GroupArtifact]] =
     withDataSource(frag.zQuery[Row].map(_.map(_.groupArtifact).toSet))

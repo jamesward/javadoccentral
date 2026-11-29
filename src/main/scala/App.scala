@@ -3,7 +3,6 @@ import nl.vroste.rezilience.Bulkhead
 import zio.*
 import zio.cache.{Cache, Lookup}
 import zio.concurrent.ConcurrentMap
-import zio.direct.*
 import zio.http.*
 
 import java.nio.file.Files
@@ -12,10 +11,8 @@ object App extends ZIOAppDefault:
 
   val server =
     ZLayer.fromZIO:
-      defer:
-        val system = ZIO.system.run
-        val maybePort = system.env("PORT").run.flatMap(_.toIntOption)
-        maybePort.fold(Server.default)(Server.defaultWithPort)
+      ZIO.systemWith(_.env("PORT")).map: port =>
+        port.flatMap(_.toIntOption).fold(Server.default)(Server.defaultWithPort)
     .flatten
 
   // Wrap the default HTTP client with request logging so every outbound call
@@ -65,35 +62,35 @@ object App extends ZIOAppDefault:
   // GAV filename without sharing a single-flight map.
   val javadocCacheLayer: ZLayer[Client & MavenCache, Nothing, Extractor.JavadocCache] =
     ZLayer.scoped:
-      defer:
-        val cacheDir = ZIO.attemptBlockingIO(Files.createTempDirectory("jar-cache-javadoc").nn.toFile).orDie.run
-        val cache = JarCache.make(
-          cacheDir,
-          JarCache.mavenCentralDownloader("javadoc"),
-          label = "javadoc",
-          warmIdleTtl = jarWarmIdleTtl,
-          coldIdleTtl = Some(jarColdIdleTtl),
-          sweepInterval = jarSweepInterval,
-        ).run
-        val misses = Bulkhead.make(maxInFlightCalls = maxConcurrentJarFetches, maxQueueing = maxQueuedJarFetches).run
-        val mavenCache = ZIO.service[MavenCache].run
-        new Extractor.JavadocCache(cache, misses, missing = Some(Extractor.MissingJars(mavenCache, "javadoc")))
+      for
+        cacheDir   <- ZIO.attemptBlockingIO(Files.createTempDirectory("jar-cache-javadoc").nn.toFile).orDie
+        cache      <- JarCache.make(
+                        cacheDir,
+                        JarCache.mavenCentralDownloader("javadoc"),
+                        label = "javadoc",
+                        warmIdleTtl = jarWarmIdleTtl,
+                        coldIdleTtl = Some(jarColdIdleTtl),
+                        sweepInterval = jarSweepInterval,
+                      )
+        misses     <- Bulkhead.make(maxInFlightCalls = maxConcurrentJarFetches, maxQueueing = maxQueuedJarFetches)
+        mavenCache <- ZIO.service[MavenCache]
+      yield new Extractor.JavadocCache(cache, misses, missing = Some(Extractor.MissingJars(mavenCache, "javadoc")))
 
   val sourcesCacheLayer: ZLayer[Client & MavenCache, Nothing, Extractor.SourcesCache] =
     ZLayer.scoped:
-      defer:
-        val cacheDir = ZIO.attemptBlockingIO(Files.createTempDirectory("jar-cache-sources").nn.toFile).orDie.run
-        val cache = JarCache.make(
-          cacheDir,
-          JarCache.mavenCentralDownloader("sources"),
-          label = "sources",
-          warmIdleTtl = jarWarmIdleTtl,
-          coldIdleTtl = Some(jarColdIdleTtl),
-          sweepInterval = jarSweepInterval,
-        ).run
-        val misses = Bulkhead.make(maxInFlightCalls = maxConcurrentJarFetches, maxQueueing = maxQueuedJarFetches).run
-        val mavenCache = ZIO.service[MavenCache].run
-        new Extractor.SourcesCache(cache, misses, missing = Some(Extractor.MissingJars(mavenCache, "sources")))
+      for
+        cacheDir   <- ZIO.attemptBlockingIO(Files.createTempDirectory("jar-cache-sources").nn.toFile).orDie
+        cache      <- JarCache.make(
+                        cacheDir,
+                        JarCache.mavenCentralDownloader("sources"),
+                        label = "sources",
+                        warmIdleTtl = jarWarmIdleTtl,
+                        coldIdleTtl = Some(jarColdIdleTtl),
+                        sweepInterval = jarSweepInterval,
+                      )
+        misses     <- Bulkhead.make(maxInFlightCalls = maxConcurrentJarFetches, maxQueueing = maxQueuedJarFetches)
+        mavenCache <- ZIO.service[MavenCache]
+      yield new Extractor.SourcesCache(cache, misses, missing = Some(Extractor.MissingJars(mavenCache, "sources")))
 
   val symbolSearchGuardLayer: ZLayer[Any, Nothing, SymbolSearch.SymbolSearchGuard] =
     ZLayer.fromZIO:
@@ -129,19 +126,19 @@ object App extends ZIOAppDefault:
     )
 
   private val logCacheStats: ZIO[Extractor.JavadocCache & Extractor.SourcesCache, Nothing, Unit] =
-    defer:
-      val javadocCacheSize  = ZIO.serviceWithZIO[Extractor.JavadocCache](_.cache.size).run
-      val sourcesCacheSize  = ZIO.serviceWithZIO[Extractor.SourcesCache](_.cache.size).run
-      val javadocCacheBytes = ZIO.serviceWithZIO[Extractor.JavadocCache](_.cache.totalBytes).run
-      val sourcesCacheBytes = ZIO.serviceWithZIO[Extractor.SourcesCache](_.cache.totalBytes).run
-      val totalMB = (javadocCacheBytes + sourcesCacheBytes) / 1024 / 1024
-      val javadocWarm   = ZIO.serviceWithZIO[Extractor.JavadocCache](_.cache.warmCount).run
-      val javadocFetch  = ZIO.serviceWithZIO[Extractor.JavadocCache](_.misses.metrics).run
-      val sourcesFetch  = ZIO.serviceWithZIO[Extractor.SourcesCache](_.misses.metrics).run
-      val javadocBusy   = ZIO.serviceWith[Extractor.JavadocCache](_.busy.sumThenReset()).run
-      val sourcesBusy   = ZIO.serviceWith[Extractor.SourcesCache](_.busy.sumThenReset()).run
-      val upstream      = UpstreamStats.snapshotAndReset.run
-      val statsAnnotations = List(
+    for
+      javadocCacheSize  <- ZIO.serviceWithZIO[Extractor.JavadocCache](_.cache.size)
+      sourcesCacheSize  <- ZIO.serviceWithZIO[Extractor.SourcesCache](_.cache.size)
+      javadocCacheBytes <- ZIO.serviceWithZIO[Extractor.JavadocCache](_.cache.totalBytes)
+      sourcesCacheBytes <- ZIO.serviceWithZIO[Extractor.SourcesCache](_.cache.totalBytes)
+      totalMB            = (javadocCacheBytes + sourcesCacheBytes) / 1024 / 1024
+      javadocWarm       <- ZIO.serviceWithZIO[Extractor.JavadocCache](_.cache.warmCount)
+      javadocFetch      <- ZIO.serviceWithZIO[Extractor.JavadocCache](_.misses.metrics)
+      sourcesFetch      <- ZIO.serviceWithZIO[Extractor.SourcesCache](_.misses.metrics)
+      javadocBusy       <- ZIO.serviceWith[Extractor.JavadocCache](_.busy.sumThenReset())
+      sourcesBusy       <- ZIO.serviceWith[Extractor.SourcesCache](_.busy.sumThenReset())
+      upstream          <- UpstreamStats.snapshotAndReset
+      statsAnnotations   = (List(
         LogAnnotation("javadocEntries", javadocCacheSize.toString),
         LogAnnotation("javadocWarm", javadocWarm.toString),
         LogAnnotation("sourcesEntries", sourcesCacheSize.toString),
@@ -155,8 +152,9 @@ object App extends ZIOAppDefault:
         LogAnnotation("sourcesFetchBusy", sourcesBusy.toString),
         // Outgoing requests per host and outcome since the last line (see UpstreamStats).
         LogAnnotation("upstream", upstream),
-      ) ++ jvmMemAnnotations
-      ZIO.logAnnotate(statsAnnotations.head, statsAnnotations.tail*)(ZIO.logInfo("cache stats")).run
+      ) ++ jvmMemAnnotations)
+      _                 <- ZIO.logAnnotate(statsAnnotations.head, statsAnnotations.tail*)(ZIO.logInfo("cache stats"))
+    yield ()
 
   // How often to sample cache / memory stats for the logs.
   private val statsInterval: Duration = 1.minute

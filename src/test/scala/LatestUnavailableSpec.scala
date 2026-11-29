@@ -1,7 +1,6 @@
 import com.jamesward.zio_http_guard.guard.Guard
 import com.jamesward.zio_mavencentral.MavenCentral
 import zio.*
-import zio.direct.*
 import zio.http.*
 import zio.test.*
 
@@ -25,14 +24,15 @@ object LatestUnavailableSpec extends ZIOSpecDefault:
 
   def spec = suite("LatestUnavailable")(
     test("latest, its JSON, the badge and the API say retry") {
-      defer:
-        val (redirect, _)   = get(Path.root / "com.foo" / "bar" / "latest").run
-        val (json, _)       = get(Path.root / "com.foo" / "bar" / "latest", Header.Accept(MediaType.application.json)).run
-        val (badge, _)      = get(Path.root / "com.foo" / "bar" / "badge.svg").run
-        val (api2, apiBody2) = Web.appWithMiddleware.runZIO(
-          Request.get(URL(Path.root / "api" / "latest-version", queryParams = QueryParams("groupId" -> "com.foo", "artifactId" -> "bar"))).addHeader(ip)
-        ).flatMap(r => r.body.asString.orDie.map(r -> _)).run
-        val logs   = ZTestLogger.logOutput.run
+      for
+        (redirect, _)    <- get(Path.root / "com.foo" / "bar" / "latest")
+        (json, _)        <- get(Path.root / "com.foo" / "bar" / "latest", Header.Accept(MediaType.application.json))
+        (badge, _)       <- get(Path.root / "com.foo" / "bar" / "badge.svg")
+        (api2, apiBody2) <- Web.appWithMiddleware.runZIO(
+                              Request.get(URL(Path.root / "api" / "latest-version", queryParams = QueryParams("groupId" -> "com.foo", "artifactId" -> "bar"))).addHeader(ip)
+                            ).flatMap(r => r.body.asString.orDie.map(r -> _))
+        logs             <- ZTestLogger.logOutput
+      yield
         val errors = logs.filter(_.logLevel.syslog == LogLevel.Error.syslog).map(_.message())
         val served = logs.count(_.message() == "Http request served")
         assertTrue(

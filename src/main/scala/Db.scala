@@ -1,7 +1,6 @@
 import com.augustnagro.magnum.{SqlExceptionEvent, SqlLogger, SqlSuccessEvent}
 import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 import zio.*
-import zio.direct.*
 
 import java.net.{URI, URLDecoder}
 import java.nio.charset.StandardCharsets.UTF_8
@@ -45,9 +44,8 @@ object Db:
       Jdbc(s"jdbc:postgresql://$host:$port/$db?$query", creds._1, creds._2)
 
   val jdbcFromEnv: ZIO[Any, Throwable, Jdbc] =
-    defer:
-      val url = ZIO.systemWith(_.env("DATABASE_URL")).someOrFail(RuntimeException("DATABASE_URL env var not set")).run
-      ZIO.fromEither(parse(url)).mapError(e => RuntimeException(s"DATABASE_URL: $e")).run
+    ZIO.systemWith(_.env("DATABASE_URL")).someOrFail(RuntimeException("DATABASE_URL env var not set")).flatMap: url =>
+      ZIO.fromEither(parse(url)).mapError(e => RuntimeException(s"DATABASE_URL: $e"))
 
   /**
    * A small HikariCP pool. `initializationFailTimeout = -1` lets the app start

@@ -3,7 +3,6 @@ import com.jamesward.zio_mavencentral.MavenCentral
 import com.jamesward.zio_mavencentral.MavenCentral.*
 import nl.vroste.rezilience.Bulkhead
 import zio.*
-import zio.direct.*
 import zio.http.{Client, Server}
 import zio.test.*
 
@@ -63,16 +62,16 @@ object FileServingSpec extends ZIOSpecDefault:
 
   private val cacheLayer: ZLayer[Any, Nothing, Extractor.JavadocCache] =
     ZLayer.scoped:
-      defer:
-        val dir = ZIO.attemptBlockingIO(Files.createTempDirectory("file-serving-spec").nn.toFile).orDie.run
-        val fromMavenCentral = JarCache.httpDownloader(g => MavenCentral.javadocUri(g.groupId, g.artifactId, g.version))
-        val download: (GroupArtifactVersion, File) => ZIO[Client & MavenCentralRepo, JarCache.DownloadError, JarMeta] =
-          (g, target) =>
-            if g.toString == gav.toString then ZIO.attemptBlockingIO(writeJar(target)).orDie.as(JarMeta(None, None))
-            else fromMavenCentral(g, target)
-        val cache  = JarCache.make(dir, download, warmIdleTtl = warmTtl, sweepInterval = 200.millis).run
-        val misses = Bulkhead.make(maxInFlightCalls = 8, maxQueueing = 16).run
-        Extractor.JavadocCache(cache, misses)
+      val fromMavenCentral = JarCache.httpDownloader(g => MavenCentral.javadocUri(g.groupId, g.artifactId, g.version))
+      val download: (GroupArtifactVersion, File) => ZIO[Client & MavenCentralRepo, JarCache.DownloadError, JarMeta] =
+        (g, target) =>
+          if g.toString == gav.toString then ZIO.attemptBlockingIO(writeJar(target)).orDie.as(JarMeta(None, None))
+          else fromMavenCentral(g, target)
+      for
+        dir    <- ZIO.attemptBlockingIO(Files.createTempDirectory("file-serving-spec").nn.toFile).orDie
+        cache  <- JarCache.make(dir, download, warmIdleTtl = warmTtl, sweepInterval = 200.millis)
+        misses <- Bulkhead.make(maxInFlightCalls = 8, maxQueueing = 16)
+      yield Extractor.JavadocCache(cache, misses)
 
   private def requestBytes(file: String): Array[Byte] =
     s"GET /${gav.groupId}/${gav.artifactId}/${gav.version}/$file HTTP/1.1\r\nHost: localhost\r\nUser-Agent: FileServingSpec\r\nX-Forwarded-For: 10.9.8.7\r\nConnection: close\r\n\r\n"
@@ -153,20 +152,21 @@ object FileServingSpec extends ZIOSpecDefault:
 
   /** Live heap and direct memory per client while `clients` downloads of `file` are paused mid-response. */
   private def heldPerClient(port: Int, file: String, clients: Int): Task[Held] =
-    defer:
-      val heapBefore   = liveHeap.run
-      val directBefore = directBytes.run
-      val release      = Promise.make[Nothing, Unit].run
-      val readies      = ZIO.foreach(1 to clients)(_ => Promise.make[Nothing, Unit]).run
-      val fibers       = ZIO.foreach(readies)(ready => heldDownload(port, file, 64 * 1024, ready, release).fork).run
-      ZIO.foreachDiscard(readies)(_.await).run
-      val heapHeld     = liveHeap.delay(500.millis).run
-      val directHeld   = directBytes.run
-      val connections  = openConnections(port).run
-      release.succeed(()).run
-      val sizes        = ZIO.foreach(fibers)(_.join).run
-      val held = Held((heapHeld - heapBefore) / clients / 1024, (directHeld - directBefore) / clients / 1024, connections)
-      ZIO.logInfo(s"measurement $file: $clients paused downloads hold $held, response sizes ${sizes.distinct}").run
+    for
+      heapBefore <- liveHeap
+      directBefore <- directBytes
+      release <- Promise.make[Nothing, Unit]
+      readies <- ZIO.foreach(1 to clients)(_ => Promise.make[Nothing, Unit])
+      fibers <- ZIO.foreach(readies)(ready => heldDownload(port, file, 64 * 1024, ready, release).fork)
+      _ <- ZIO.foreachDiscard(readies)(_.await)
+      heapHeld <- liveHeap.delay(500.millis)
+      directHeld <- directBytes
+      connections <- openConnections(port)
+      _ <- release.succeed(())
+      sizes <- ZIO.foreach(fibers)(_.join)
+      held = Held((heapHeld - heapBefore) / clients / 1024, (directHeld - directBefore) / clients / 1024, connections)
+      _ <- ZIO.logInfo(s"measurement $file: $clients paused downloads hold $held, response sizes ${sizes.distinct}")
+    yield
       held
 
   // A real javadoc site (Scala 3 scaladoc): its index.html pulls in ~60 scripts, styles, fonts and images.
@@ -212,14 +212,14 @@ object FileServingSpec extends ZIOSpecDefault:
   final case class PageAssets(direct: List[String], all: List[String])
 
   private def pageAssets(port: Int): Task[PageAssets] =
-    defer:
-      val index   = get(port, zioBase + "index.html", keepText = true).run
-      val direct  = assetRefs(zioBase + "index.html", index.text)
-      val nested  = ZIO.foreach(direct.filter(_.endsWith(".css")))(css => get(port, css, keepText = true).map(g => assetRefs(css, g.text))).run.flatten
-      val all     = (direct ++ nested).distinct
-      val present = ZIO.filter(all)(path => get(port, path, method = "HEAD").map(_.status == 200)).run.toSet
-      ZIO.logInfo(s"page assets missing from the jar: ${all.filterNot(present).mkString(", ")}").run
-      PageAssets(direct.filter(present), all.filter(present))
+    for
+      index   <- get(port, zioBase + "index.html", keepText = true)
+      direct   = assetRefs(zioBase + "index.html", index.text)
+      nested  <- ZIO.foreach(direct.filter(_.endsWith(".css")))(css => get(port, css, keepText = true).map(g => assetRefs(css, g.text))).map(_.flatten)
+      all      = (direct ++ nested).distinct
+      present <- ZIO.filter(all)(path => get(port, path, method = "HEAD").map(_.status == 200)).map(_.toSet)
+      _       <- ZIO.logInfo(s"page assets missing from the jar: ${all.filterNot(present).mkString(", ")}")
+    yield PageAssets(direct.filter(present), all.filter(present))
 
   /** A browser's first visit: index.html, then its assets 6 at a time (the HTTP/1.1 per-host limit). Returns the wall time in ms. */
   private def pageLoad(port: Int, assets: List[String]): Task[Double] =
@@ -228,13 +228,13 @@ object FileServingSpec extends ZIOSpecDefault:
 
   /** Median of 20 first-visit page loads, after 5 to warm up. */
   private def measurePageLoad(port: Int, label: String, assets: List[String]): Task[Double] =
-    defer:
-      ZIO.foreachDiscard(1 to 5)(_ => pageLoad(port, assets)).run
-      val loads  = ZIO.foreach(1 to 20)(_ => pageLoad(port, assets)).run.sorted
-      val bytes  = ZIO.foreach(assets)(get(port, _)).run.map(_.bytes).sum
-      val median = loads(loads.size / 2)
-      ZIO.logInfo(f"measurement page load ($label): ${assets.size + 1} files, ${bytes / 1024} KB, median $median%.1f ms, p90 ${loads((loads.size * 9) / 10)}%.1f ms, min ${loads.head}%.1f ms").run
-      median
+    for
+      _      <- ZIO.foreachDiscard(1 to 5)(_ => pageLoad(port, assets))
+      loads  <- ZIO.foreach(1 to 20)(_ => pageLoad(port, assets)).map(_.sorted)
+      bytes  <- ZIO.foreach(assets)(get(port, _)).map(_.map(_.bytes).sum)
+      median  = loads(loads.size / 2)
+      _      <- ZIO.logInfo(f"measurement page load ($label): ${assets.size + 1} files, ${bytes / 1024} KB, median $median%.1f ms, p90 ${loads((loads.size * 9) / 10)}%.1f ms, min ${loads.head}%.1f ms")
+    yield median
 
   /** Open file descriptors on this spec's cached jars (a leaked `ZipFile` or entry stream keeps one). */
   private def jarFds: UIO[Long] =
@@ -273,30 +273,33 @@ object FileServingSpec extends ZIOSpecDefault:
       f"$label%-6s x$requests%-5d parallelism=$parallelism  $msPerRequest%8.3f ms/request  $allocatedKbPerRequest%7d KB allocated/request"
 
   private def measure(label: String, requests: Int, parallelism: Int)(one: Task[Long]): Task[Measurement] =
-    defer:
-      val before          = allocatedBytes.run
-      val (took, _)       = ZIO.foreachParDiscard(1 to requests)(_ => one).withParallelism(parallelism).timed.run
-      val after           = allocatedBytes.run
-      val m = Measurement(label, requests, parallelism, took.toNanos.toDouble / 1e6 / requests, (after - before) / 1024 / requests)
-      ZIO.logInfo(s"measurement $m").run
+    for
+      before <- allocatedBytes
+      (took, _) <- ZIO.foreachParDiscard(1 to requests)(_ => one).withParallelism(parallelism).timed
+      after <- allocatedBytes
+      m = Measurement(label, requests, parallelism, took.toNanos.toDouble / 1e6 / requests, (after - before) / 1024 / requests)
+      _ <- ZIO.logInfo(s"measurement $m")
+    yield
       m
 
   private def round(port: Int): Task[List[Measurement]] =
-    defer:
-      val smallSeq = measure("small", 500, 1)(download(port, "small.html")).run
-      val smallPar = measure("small", 1000, 8)(download(port, "small.html")).run
-      val bigSeq   = measure("big", 10, 1)(download(port, "big.js")).run
-      val bigPar   = measure("big", 16, 8)(download(port, "big.js")).run
+    for
+      smallSeq <- measure("small", 500, 1)(download(port, "small.html"))
+      smallPar <- measure("small", 1000, 8)(download(port, "small.html"))
+      bigSeq <- measure("big", 10, 1)(download(port, "big.js"))
+      bigPar <- measure("big", 16, 8)(download(port, "big.js"))
+    yield
       List(smallSeq, smallPar, bigSeq, bigPar)
 
   def spec = suite("FileServing")(
     test("serves entries with their bytes, Content-Length and Content-Type, and 404s a missing one") {
-      defer:
-        val port    = Server.install(Web.appWithMiddleware).run
-        val small   = fetch(port, "small.html").run
-        val empty   = fetch(port, "empty.txt").run
-        val missing = fetch(port, "missing.html").run
-        val bigSize = download(port, "big.js").run
+      for
+        port <- Server.install(Web.appWithMiddleware)
+        small <- fetch(port, "small.html")
+        empty <- fetch(port, "empty.txt")
+        missing <- fetch(port, "missing.html")
+        bigSize <- download(port, "big.js")
+      yield
         assertTrue(
           small.status == 200,
           small.body == smallChunk,
@@ -309,29 +312,29 @@ object FileServingSpec extends ZIOSpecDefault:
         )
     },
     test("measurements: a big file doesn't cost its size in heap") {
-      defer:
-        val port = Server.install(Web.appWithMiddleware).run
+      for
+        port   <- Server.install(Web.appWithMiddleware)
         // Warm up: fetch the jar, JIT the paths, fill netty's pools.
-        ZIO.foreachDiscard(1 to 200)(_ => download(port, "small.html")).run
-        ZIO.foreachDiscard(1 to 5)(_ => download(port, "big.js")).run
-        val rounds   = ZIO.foreach(1 to 3)(_ => round(port)).run.flatten
-        ZIO.logInfo(rounds.mkString("measurements\n", "\n", "")).run
-        val held     = heldPerClient(port, "big.js", 8).run
-        assertTrue(held.heapKbPerClient < 4L * 1024, held.directKbPerClient < 4L * 1024, held.openConnections >= 8L)
+        _      <- ZIO.foreachDiscard(1 to 200)(_ => download(port, "small.html"))
+        _      <- ZIO.foreachDiscard(1 to 5)(_ => download(port, "big.js"))
+        rounds <- ZIO.foreach(1 to 3)(_ => round(port)).map(_.flatten)
+        _      <- ZIO.logInfo(rounds.mkString("measurements\n", "\n", ""))
+        held   <- heldPerClient(port, "big.js", 8)
+      yield assertTrue(held.heapKbPerClient < 4L * 1024, held.directKbPerClient < 4L * 1024, held.openConnections >= 8L)
     },
     test("a real javadoc page: every file it loads is cacheable, 304s when revalidated, and HEAD has its length") {
-      defer:
-        val port   = Server.install(Web.appWithMiddleware).run
-        val assets = pageAssets(port).run
-        val files  = (zioBase + "index.html") :: assets.all
-        val checks = ZIO.foreach(files): path =>
-          defer:
-            val got  = get(port, path).run
-            val etag = got.headers.getOrElse("etag", "")
-            val revalidated = get(port, path, headers = List("If-None-Match" -> etag)).run
-            val since       = get(port, path, headers = List("If-Modified-Since" -> "Thu, 01 Jan 1970 00:00:00 GMT")).run
-            val head        = get(port, path, method = "HEAD").run
-            val problems = List(
+      for
+        port   <- Server.install(Web.appWithMiddleware)
+        assets <- pageAssets(port)
+        files   = (zioBase + "index.html") :: assets.all
+        checks <- ZIO.foreach(files): path =>
+          for
+            got <- get(port, path)
+            etag = got.headers.getOrElse("etag", "")
+            revalidated <- get(port, path, headers = List("If-None-Match" -> etag))
+            since <- get(port, path, headers = List("If-Modified-Since" -> "Thu, 01 Jan 1970 00:00:00 GMT"))
+            head <- get(port, path, method = "HEAD")
+            problems = List(
               Option.when(got.status != 200)(s"status ${got.status}"),
               Option.when(etag != s"W/\"$path\"")(s"etag '$etag'"),
               Option.when(!got.headers.get("last-modified").contains("Thu, 01 Jan 1970 00:00:00 GMT"))("last-modified"),
@@ -341,45 +344,46 @@ object FileServingSpec extends ZIOSpecDefault:
               Option.when(since.status != 304 || since.bytes != 0L)(s"If-Modified-Since gave ${since.status}"),
               Option.when(head.status != 200 || head.bytes != 0L || head.headers.get("content-length") != got.headers.get("content-length"))(s"HEAD ${head.status} ${head.headers.get("content-length")}"),
             ).flatten
+          yield
             Option.when(problems.nonEmpty)(s"$path: ${problems.mkString(", ")}")
-        .run.flatten
-        ZIO.logInfo(s"measurement page assets: ${files.size} files").run
-        assertTrue(files.size >= 40, checks.isEmpty)
+        _      <- ZIO.logInfo(s"measurement page assets: ${files.size} files")
+      yield assertTrue(files.size >= 40, checks.flatten.isEmpty)
     } @@ MavenCentralRetry.aspect,
     test("measurements: loading a real javadoc page") {
-      defer:
-        val port   = Server.install(Web.appWithMiddleware).run
-        val assets = pageAssets(port).run
-        val direct = measurePageLoad(port, "index.html's own references", assets.direct).run
-        val all    = measurePageLoad(port, "with stylesheet references", assets.all).run
+      for
+        port <- Server.install(Web.appWithMiddleware)
+        assets <- pageAssets(port)
+        direct <- measurePageLoad(port, "index.html's own references", assets.direct)
+        all <- measurePageLoad(port, "with stylesheet references", assets.all)
+      yield
         assertTrue(direct > 0.0, all > 0.0)
     } @@ MavenCentralRetry.aspect,
     test("aborted downloads release the jar entry, file descriptors and direct memory") {
-      defer:
-        val port  = Server.install(Web.appWithMiddleware).run
-        val cache = ZIO.service[Extractor.JavadocCache].run.cache
+      for
+        port         <- Server.install(Web.appWithMiddleware)
+        cache        <- ZIO.serviceWith[Extractor.JavadocCache](_.cache)
 
         // Warm up: fetch the jar, load classes, fill netty's pools.
-        val fullSize = download(port, "big.js").run
-        ZIO.foreachDiscard(1 to 3)(_ => abort(port, "big.js", 256 * 1024)).run
-        settle.run
-        val fdsBefore    = jarFds.run
-        val connsBefore  = openConnections(port).run
-        val directBefore = directBytes.run
+        fullSize     <- download(port, "big.js")
+        _            <- ZIO.foreachDiscard(1 to 3)(_ => abort(port, "big.js", 256 * 1024))
+        _            <- settle
+        fdsBefore    <- jarFds
+        connsBefore  <- openConnections(port)
+        directBefore <- directBytes
 
         // Abort at different points: right after the headers, and partway
         // through the body. Some run concurrently.
-        ZIO.foreachParDiscard(1 to 40)(i => abort(port, "big.js", if i % 2 == 0 then 1 else 1024 * 1024)).withParallelism(4).run
-        settle.run
-        val fdsAfter    = jarFds.run
-        val connsAfter  = openConnections(port).run
-        val directAfter = directBytes.run
-        val warmAfter   = cache.warmCount.run
+        _            <- ZIO.foreachParDiscard(1 to 40)(i => abort(port, "big.js", if i % 2 == 0 then 1 else 1024 * 1024)).withParallelism(4)
+        _            <- settle
+        fdsAfter     <- jarFds
+        connsAfter   <- openConnections(port)
+        directAfter  <- directBytes
+        warmAfter    <- cache.warmCount
 
         // The server still serves the file in full afterwards.
-        val afterSize = download(port, "big.js").run
-        ZIO.logInfo(s"jar fds $fdsBefore -> $fdsAfter, open connections $connsBefore -> $connsAfter, direct ${directBefore / 1024 / 1024}MB -> ${directAfter / 1024 / 1024}MB, warm=$warmAfter").run
-        assertTrue(
+        afterSize    <- download(port, "big.js")
+        _            <- ZIO.logInfo(s"jar fds $fdsBefore -> $fdsAfter, open connections $connsBefore -> $connsAfter, direct ${directBefore / 1024 / 1024}MB -> ${directAfter / 1024 / 1024}MB, warm=$warmAfter")
+      yield assertTrue(
           fullSize > bigSize.toLong,
           afterSize == fullSize,
           warmAfter == 0,
@@ -389,15 +393,16 @@ object FileServingSpec extends ZIOSpecDefault:
         )
     },
     test("the warm check detects a reference that is still held") {
-      defer:
-        val cache  = ZIO.service[Extractor.JavadocCache].run
-        val handle = cache.get(gav).run
-        val held   = Promise.make[Nothing, Unit].run
-        val reader = handle.streamEntry("big.js").take(1).tap(_ => held.await).runDrain.fork.run
-        ZIO.sleep(warmTtl * 3).run
-        val warm = cache.cache.warmCount.run
-        held.succeed(()).run
-        reader.join.run
+      for
+        cache <- ZIO.service[Extractor.JavadocCache]
+        handle <- cache.get(gav)
+        held <- Promise.make[Nothing, Unit]
+        reader <- handle.streamEntry("big.js").take(1).tap(_ => held.await).runDrain.fork
+        _ <- ZIO.sleep(warmTtl * 3)
+        warm <- cache.cache.warmCount
+        _ <- held.succeed(())
+        _ <- reader.join
+      yield
         assertTrue(warm == 1)
     },
   ).provide(

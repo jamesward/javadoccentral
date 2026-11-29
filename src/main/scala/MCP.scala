@@ -3,7 +3,6 @@ import com.jamesward.ziohttp.mcp.*
 import com.jamesward.zio_mavencentral.MavenCentral.*
 import com.jamesward.zio_mavencentral.JarCache
 import zio.*
-import zio.direct.*
 import zio.schema.{Schema, derived}
 import zio.schema.annotation.description
 import com.jamesward.ziohttp.mcp.OptBool.*
@@ -314,9 +313,7 @@ object MCP:
     .handle: (input: GroupArtifactVersion) =>
       logMcp("get_javadoc_index", input.toString):
         ZIO.scoped:
-          defer:
-            SymbolSearch.indexJavadocContents(input).run
-            ApiDocs.index(input).run
+          SymbolSearch.indexJavadocContents(input) *> ApiDocs.index(input)
       .mapError(ErrorMessages.entry(ErrorMessages.Jar.Javadoc))
 
   val listJavadocSymbolsTool = McpTool("list_javadoc_symbols")
@@ -325,9 +322,7 @@ object MCP:
     .handle: (input: JavadocSymbolsQuery) =>
       logMcp("list_javadoc_symbols", input.toString):
         ZIO.scoped:
-          defer:
-            SymbolSearch.indexJavadocContents(input.gav).run
-            Extractor.filterContents(ApiDocs.contents(input.gav).run, input.filter)
+          SymbolSearch.indexJavadocContents(input.gav) *> ApiDocs.contents(input.gav).map(Extractor.filterContents(_, input.filter))
       .mapError(ErrorMessages.jar(ErrorMessages.Jar.Javadoc))
 
   val getJavadocSymbolTool = McpTool("get_javadoc_symbol")

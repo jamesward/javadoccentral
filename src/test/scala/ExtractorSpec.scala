@@ -1,7 +1,6 @@
 import com.jamesward.zio_mavencentral.MavenCentral
 import com.jamesward.zio_mavencentral.MavenCentral.*
 import com.jamesward.zio_mavencentral.JarCache
-import zio.direct.*
 import zio.http.Client
 import zio.test.*
 import zio.test.Assertion.failsWithA
@@ -20,15 +19,15 @@ object ExtractorSpec extends ZIOSpecDefault:
    * cross-check, not a re-run of the parser.
    */
   private def expectedJavaFqns(handle: JarCache.JarHandle): ZIO[Any, Nothing, Set[String]] =
-    defer:
-      val listing = handle.readEntryString("element-list")
+    for
+      listing      <- handle.readEntryString("element-list")
         .orElse(handle.readEntryString("package-list"))
         .orElseSucceed("")
-        .run
-      val packages     = parsePackageList(listing)
-      val classEntries = handle.filterEntryNames { name =>
+      packages     = parsePackageList(listing)
+      classEntries <- handle.filterEntryNames { name =>
         name.endsWith(".html") && !name.contains("class-use")
-      }.run
+      }
+    yield
       classEntries.flatMap(name => javaFqnFor(name, packages))
 
   /** Parse an `element-list` / `package-list` body into its package set. */
@@ -52,7 +51,7 @@ object ExtractorSpec extends ZIOSpecDefault:
         val stripped = dirSegs.drop(1).mkString(".")
         Option.when(dirSegs.nonEmpty && packages.contains(stripped))(s"$stripped.$cls")
 
-  /** Last path segment of a jar entry (no `Array` inside defer). */
+  /** Last path segment of a jar entry. */
   private def lastSegment(path: String): String =
     path.substring(path.lastIndexOf('/') + 1)
 
@@ -64,11 +63,12 @@ object ExtractorSpec extends ZIOSpecDefault:
    */
   private def javaFqnsMatchJar(label: String, g: MavenCentral.GroupArtifactVersion, sampleFqns: String*) =
     test(s"java fqns verified against jar contents - $label"):
-      defer:
-        val handle   = Extractor.javadocJar(g).run
-        val expected = expectedJavaFqns(handle).run
-        val contents = Extractor.javadocContents(g).run
-        val fqns     = contents.map(_.fqn)
+      for
+        handle   <- Extractor.javadocJar(g)
+        expected <- expectedJavaFqns(handle)
+        contents <- Extractor.javadocContents(g)
+        fqns     = contents.map(_.fqn)
+      yield
         assertTrue(expected.nonEmpty) &&
           assertTrue(fqns == expected) &&
           assertTrue(fqns.forall(_.contains('.'))) &&
@@ -127,8 +127,9 @@ object ExtractorSpec extends ZIOSpecDefault:
       )
     } @@ MavenCentralRetry.aspect,
     test("scaladoc - zio-mavencentral_3") {
-      defer:
-        val scaladoc = Extractor.javadocContents(gav("com.jamesward", "zio-mavencentral_3", "0.12.0")).run
+      for
+        scaladoc <- Extractor.javadocContents(gav("com.jamesward", "zio-mavencentral_3", "0.12.0"))
+      yield
         assertTrue(
           scaladoc.size == 128,
           scaladoc.exists { contents =>
@@ -140,22 +141,25 @@ object ExtractorSpec extends ZIOSpecDefault:
         )
     } @@ MavenCentralRetry.aspect,
     test("scaladoc - zio_3") {
-      defer:
-        val scaladoc = Extractor.javadocContents(gav("dev.zio", "zio_3", "2.1.9")).run
+      for
+        scaladoc <- Extractor.javadocContents(gav("dev.zio", "zio_3", "2.1.9"))
+      yield
         assertTrue(
           scaladoc.size == 3696
         )
     } @@ MavenCentralRetry.aspect,
     test("scaladoc - zio_2.13") {
-      defer:
-        val scaladoc = Extractor.javadocContents(gav("dev.zio", "zio_2.13", "2.1.9")).run
+      for
+        scaladoc <- Extractor.javadocContents(gav("dev.zio", "zio_2.13", "2.1.9"))
+      yield
         assertTrue(
           scaladoc.size == 544
         )
     } @@ MavenCentralRetry.aspect,
     test("kotlin - ktor-io-jvm/3.2.3") {
-      defer:
-        val doccontents = Extractor.javadocContents(gav("io.ktor", "ktor-io-jvm", "3.2.3")).run
+      for
+        doccontents <- Extractor.javadocContents(gav("io.ktor", "ktor-io-jvm", "3.2.3"))
+      yield
         assertTrue(
           doccontents.size == 465,
           doccontents.exists(_.fqn == "io.ktor.utils.io.pool.SingleInstancePool"),
@@ -163,8 +167,9 @@ object ExtractorSpec extends ZIOSpecDefault:
         )
     } @@ MavenCentralRetry.aspect,
     test("java - spring-ai-mcp/1.0.1") {
-      defer:
-        val doccontents = Extractor.javadocContents(gav("org.springframework.ai", "spring-ai-mcp", "1.0.1")).run
+      for
+        doccontents <- Extractor.javadocContents(gav("org.springframework.ai", "spring-ai-mcp", "1.0.1"))
+      yield
         assertTrue(
           doccontents.size == 8,
           doccontents.exists(_.fqn == "org.springframework.ai.mcp.SyncMcpToolCallback")
@@ -180,12 +185,11 @@ object ExtractorSpec extends ZIOSpecDefault:
     // pins the real fully-qualified names, re-derived from the jar itself.
     test("java (old package-list/frames) - jackson-databind/2.22.1 uses package-list, not element-list") {
       val g = gav("com.fasterxml.jackson.core", "jackson-databind", "2.22.1")
-      defer:
-        val handle = Extractor.javadocJar(g).run
-        assertTrue(
-          handle.hasEntry("package-list").run,
-          !handle.hasEntry("element-list").run,
-        )
+      for
+        handle         <- Extractor.javadocJar(g)
+        hasPackageList <- handle.hasEntry("package-list")
+        hasElementList <- handle.hasEntry("element-list")
+      yield assertTrue(hasPackageList, !hasElementList)
     } @@ MavenCentralRetry.aspect,
     javaFqnsMatchJar(
       "jackson-databind/2.22.1 (old package-list)",
@@ -197,9 +201,10 @@ object ExtractorSpec extends ZIOSpecDefault:
     ),
     test("java - jackson-databind/2.22.1 does NOT regress to bruteForce simple names") {
       val g = gav("com.fasterxml.jackson.core", "jackson-databind", "2.22.1")
-      defer:
-        val contents = Extractor.javadocContents(g).run
-        val fqns     = contents.map(_.fqn)
+      for
+        contents <- Extractor.javadocContents(g)
+        fqns     = contents.map(_.fqn)
+      yield
         assertTrue(
           // the bruteForce fallback produced these bare simple names + noise
           !fqns.contains("ObjectMapper"),
@@ -226,14 +231,15 @@ object ExtractorSpec extends ZIOSpecDefault:
     //     at a real entry in the jar (scaladoc/kotlindoc links carry anchors). ---
     test("scala - zio-mavencentral_3 links resolve to real jar entries") {
       val g = gav("com.jamesward", "zio-mavencentral_3", "0.12.0")
-      defer:
-        val handle   = Extractor.javadocJar(g).run
-        val names    = handle.entryNames.run
-        val contents = Extractor.javadocContents(g).run
-        val unresolved = contents
+      for
+        handle     <- Extractor.javadocJar(g)
+        names      <- handle.entryNames
+        contents   <- Extractor.javadocContents(g)
+        unresolved = contents
           .filterNot(_.external)
           .map(_.link.takeWhile(_ != '#'))
           .filterNot(names.contains)
+      yield
         assertTrue(
           contents.nonEmpty,
           unresolved.isEmpty,
@@ -242,9 +248,10 @@ object ExtractorSpec extends ZIOSpecDefault:
     } @@ MavenCentralRetry.aspect,
     test("kotlin - ktor-io-jvm/3.2.3 fqns are qualified and type carries the declaration") {
       val g = gav("io.ktor", "ktor-io-jvm", "3.2.3")
-      defer:
-        val contents = Extractor.javadocContents(g).run
-        val fqns     = contents.map(_.fqn)
+      for
+        contents <- Extractor.javadocContents(g)
+        fqns     = contents.map(_.fqn)
+      yield
         assertTrue(
           contents.nonEmpty,
           fqns.contains("io.ktor.utils.io.pool.SingleInstancePool"),
@@ -256,15 +263,17 @@ object ExtractorSpec extends ZIOSpecDefault:
         )
     } @@ MavenCentralRetry.aspect,
     test("symbolContents - zio-mavencentral_3") {
-      defer:
-        val contents = Extractor.javadocSymbolContents(gav("com.jamesward", "zio-mavencentral_3", "0.12.0"), "com/jamesward/zio_mavencentral/MavenCentral$$GroupId$.html#unapply-fffffd22", Extractor.LinkBase.Jar).run
+      for
+        contents <- Extractor.javadocSymbolContents(gav("com.jamesward", "zio-mavencentral_3", "0.12.0"), "com/jamesward/zio_mavencentral/MavenCentral$$GroupId$.html#unapply-fffffd22", Extractor.LinkBase.Jar)
+      yield
         assertTrue(
           contents.contains("com.jamesward.zio_mavencentral.MavenCentral.GroupId")
         )
     } @@ MavenCentralRetry.aspect,
     test("symbolContents - smaller") {
-      defer:
-        val contents = Extractor.javadocSymbolContents(gav("com.vaadin", "vaadin-confirm-dialog-flow", "24.9.0"), "com/vaadin/flow/component/confirmdialog/ConfirmDialog.html", Extractor.LinkBase.Jar).run
+      for
+        contents <- Extractor.javadocSymbolContents(gav("com.vaadin", "vaadin-confirm-dialog-flow", "24.9.0"), "com/vaadin/flow/component/confirmdialog/ConfirmDialog.html", Extractor.LinkBase.Jar)
+      yield
         assertTrue(
           contents.length < 55_000,
           contents.contains("This method is inherited from"),
@@ -303,9 +312,10 @@ object ExtractorSpec extends ZIOSpecDefault:
       )
     },
     test("index of frames-era javadoc is the overview, not the Frame Alert") {
-      defer:
-        val single = Extractor.index(gav("org.webjars", "webjars-locator-core", "0.59")).run
-        val multi  = Extractor.index(gav("com.fasterxml.jackson.core", "jackson-databind", "2.22.1")).run
+      for
+        single <- Extractor.index(gav("org.webjars", "webjars-locator-core", "0.59"))
+        multi  <- Extractor.index(gav("com.fasterxml.jackson.core", "jackson-databind", "2.22.1"))
+      yield
         assertTrue(
           !single.contains("Frame Alert"),
           single.contains("WebJarAssetLocator"),
@@ -314,15 +324,17 @@ object ExtractorSpec extends ZIOSpecDefault:
         )
     } @@ MavenCentralRetry.aspect,
     test("index of single-module modern javadoc follows the Refresh redirect") {
-      defer:
-        val index = Extractor.index(gav("org.webjars", "webjars-locator-lite", "1.1.3")).run
+      for
+        index <- Extractor.index(gav("org.webjars", "webjars-locator-lite", "1.1.3"))
+      yield
         assertTrue(index.contains("org.webjars.locator_lite"), index.contains("Packages"))
     } @@ MavenCentralRetry.aspect,
     test("javadoc symbol page drops navigation, external links and link titles") {
-      defer:
-        val page = Extractor.javadocSymbolContents(
+      for
+        page <- Extractor.javadocSymbolContents(
           gav("org.webjars", "webjars-locator-core", "0.59"), "org/webjars/WebJarAssetLocator.html", Extractor.LinkBase.Jar,
-        ).run
+        )
+      yield
         assertTrue(
           page.contains("Locate WebJar assets"),
           page.contains("getFullPath"),
@@ -339,22 +351,25 @@ object ExtractorSpec extends ZIOSpecDefault:
         )
     } @@ MavenCentralRetry.aspect,
     test("markdown served at the page URL keeps page-relative links") {
-      defer:
-        val page = Extractor.javadocSymbolContents(
+      for
+        page <- Extractor.javadocSymbolContents(
           gav("org.webjars", "webjars-locator-core", "0.59"), "org/webjars/WebJarAssetLocator.html", Extractor.LinkBase.Page,
-        ).run
+        )
+      yield
         assertTrue(page.contains("(../../org/webjars/WebJarAssetLocator.WebJarInfo.html)"), !page.contains("docs.oracle.com"))
     } @@ MavenCentralRetry.aspect,
     test("sourceContents - zio-mavencentral_3") {
-      defer:
-        val contents = Extractor.sourceFileContents(gav("com.jamesward", "zio-mavencentral_3", "0.12.0"), "com/jamesward/zio_mavencentral/MavenCentral.scala").run
+      for
+        contents <- Extractor.sourceFileContents(gav("com.jamesward", "zio-mavencentral_3", "0.12.0"), "com/jamesward/zio_mavencentral/MavenCentral.scala")
+      yield
         assertTrue(
           contents.contains("object MavenCentral:")
         )
     } @@ MavenCentralRetry.aspect,
     test("listSourceContents - zio-mavencentral_3") {
-      defer:
-        val contents = Extractor.sourceContents(gav("com.jamesward", "zio-mavencentral_3", "0.12.0")).run
+      for
+        contents <- Extractor.sourceContents(gav("com.jamesward", "zio-mavencentral_3", "0.12.0"))
+      yield
         assertTrue(
           // jar entries: META-INF/MANIFEST.MF + the source file (directory entries
           // are filtered by sourceContents).
@@ -369,8 +384,9 @@ object ExtractorSpec extends ZIOSpecDefault:
       // `get` wraps that entry in a new `JarHandle`, so compare the entry's
       // `meta` (one instance per entry), not the handles.
       val g = gav("com.jamesward", "zio-mavencentral_3", "0.12.0")
-      defer:
-        val handles = ZIO.foreachPar(1 to 10)(_ => Extractor.javadocJar(g)).run
+      for
+        handles <- ZIO.foreachPar(1 to 10)(_ => Extractor.javadocJar(g))
+      yield
         assertTrue(
           handles.size == 10,
           handles.forall(_.meta eq handles.head.meta),
@@ -399,8 +415,9 @@ object ExtractorSpec extends ZIOSpecDefault:
         gav("dev.zio", "zio-streams_3", "2.1.25"),
         gav("dev.zio", "zio-test_3", "2.1.25"),
       )
-      defer:
-        val handles = ZIO.foreachPar(gavs)(Extractor.javadocJar).run
+      for
+        handles <- ZIO.foreachPar(gavs)(Extractor.javadocJar)
+      yield
         assertTrue(handles.size == 20, handles.forall(_.sizeBytes > 0L))
     } @@ MavenCentralRetry.aspect @@ TestAspect.timeout(2.minutes) @@ TestAspect.withLiveClock
   ).provide(

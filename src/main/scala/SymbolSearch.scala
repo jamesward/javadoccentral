@@ -1,7 +1,6 @@
 import com.jamesward.zio_mavencentral.MavenCentral
 import zio.*
 import zio.concurrent.ConcurrentMap
-import zio.direct.*
 import zio.http.*
 import zio.http.Header.Authorization
 import zio.json.{DecoderOps, JsonCodec}
@@ -54,47 +53,50 @@ object SymbolSearch:
       private val url = URL.decode(inferenceUrl).getOrElse(throw new RuntimeException("invalid inference url"))
 
       def req(prompt: String): ZIO[Client & Scope, Throwable, Response] =
-        defer:
-          val client = ZIO.serviceWith[Client](_.addHeader(Authorization.Bearer(token = inferenceKey)).url(url)).run
-          val inferenceRequest = InferenceRequest(inferenceModelId, List(Message(content = prompt)))
-          client.post("/v1/chat/completions")(Body.json(inferenceRequest)).run
+        val inferenceRequest = InferenceRequest(inferenceModelId, List(Message(content = prompt)))
+        ZIO.serviceWithZIO[Client]:
+          _.addHeader(Authorization.Bearer(token = inferenceKey)).url(url).post("/v1/chat/completions")(Body.json(inferenceRequest))
 
   val herokuInferenceLayer: ZLayer[Any, Throwable, HerokuInference] =
     ZLayer.fromZIO:
-      defer:
-        val system = ZIO.system.run
-        val inferenceUrl = system.env("INFERENCE_URL").map(_.filter(_.nonEmpty)).someOrFail(new RuntimeException("INFERENCE_URL env var not set")).run
-        val inferenceKey = system.env("INFERENCE_KEY").map(_.filter(_.nonEmpty)).someOrFail(new RuntimeException("INFERENCE_KEY env var not set")).run
-        val inferenceModelId = system.env("INFERENCE_MODEL_ID").map(_.filter(_.nonEmpty)).someOrFail(new RuntimeException("INFERENCE_MODEL_ID env var not set")).run
-        HerokuInference.Live(inferenceUrl, inferenceKey, inferenceModelId)
+      for
+        inferenceUrl     <- requiredEnv("INFERENCE_URL")
+        inferenceKey     <- requiredEnv("INFERENCE_KEY")
+        inferenceModelId <- requiredEnv("INFERENCE_MODEL_ID")
+      yield HerokuInference.Live(inferenceUrl, inferenceKey, inferenceModelId)
+
+  private def requiredEnv(name: String): Task[String] =
+    ZIO.systemWith(_.env(name)).map(_.filter(_.nonEmpty)).someOrFail(new RuntimeException(s"$name env var not set"))
 
   // todo: heroku inference structured output??
   def aiSearch(symbol: String): ZIO[HerokuInference & Client & Scope, InferenceError, Set[MavenCentral.GroupArtifact]] =
-    defer:
-      val herokuInference = ZIO.service[HerokuInference].run
-      val prompt =
-        s"""List the most probable maven central artifacts that contain the symbol: `$symbol`
-          |If you don't know the maven group id or artifact id, just return an empty list.
-          |The response must be JSON structured in this format:
-          |[
-          |  {
-          |    groupId: "the maven group id",
-          |    artifactId: "the maven artifact id"
-          |  }
-          |]
-          |""".stripMargin
-      val resp = herokuInference.req(prompt).mapError(e => InferenceError(e.getMessage)).run
-      if !resp.status.isSuccess then
-        val errorBody = resp.body.asString.mapError(e => InferenceError(e.getMessage)).run
-        ZIO.fail(InferenceError(s"Inference request failed with status ${resp.status}: $errorBody")).run
-
-      val body = resp.body.asJson[MessageResponse].tapError: e =>
-        ZIO.logAnnotate(LogAnnotation("error", e.getMessage))(ZIO.logError("Failed to parse inference response"))
-      .mapError(e => InferenceError(s"Failed to parse inference response: ${e.getMessage}"))
-      .run
-      val choice = ZIO.fromOption(body.choices.headOption).orElseFail(InferenceError("no llm messages found in response")).run
+    val prompt =
+      s"""List the most probable maven central artifacts that contain the symbol: `$symbol`
+        |If you don't know the maven group id or artifact id, just return an empty list.
+        |The response must be JSON structured in this format:
+        |[
+        |  {
+        |    groupId: "the maven group id",
+        |    artifactId: "the maven artifact id"
+        |  }
+        |]
+        |""".stripMargin
+    for
+      resp   <- ZIO.serviceWithZIO[HerokuInference](_.req(prompt)).mapError(e => InferenceError(e.getMessage))
+      _      <- failUnlessSuccess(resp)
+      body   <- resp.body.asJson[MessageResponse].tapError: e =>
+                  ZIO.logAnnotate(LogAnnotation("error", e.getMessage))(ZIO.logError("Failed to parse inference response"))
+                .mapError(e => InferenceError(s"Failed to parse inference response: ${e.getMessage}"))
+      choice <- ZIO.fromOption(body.choices.headOption).orElseFail(InferenceError("no llm messages found in response"))
+    yield
       val workaroundForMarkdownContent = choice.message.content.replace("```json", "").replace("```", "").trim
       workaroundForMarkdownContent.fromJson[Set[MavenCentral.GroupArtifact]].getOrElse(Set.empty)
+
+  private def failUnlessSuccess(resp: Response): IO[InferenceError, Unit] =
+    if resp.status.isSuccess then ZIO.unit
+    else
+      resp.body.asString.mapError(e => InferenceError(e.getMessage)).flatMap: errorBody =>
+        ZIO.fail(InferenceError(s"Inference request failed with status ${resp.status}: $errorBody"))
 
   /** How a symbol query was matched. */
   enum Match derives CanEqual:
@@ -205,39 +207,35 @@ object SymbolSearch:
 
   /** Asks AI search for the artifacts, keeps the real ones, and schedules indexing them. */
   private def aiSearchAndIndex(symbol: String): ZIO[HerokuInference & Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolIndex & SymbolSearchGuard, SearchError, Set[MavenCentral.GroupArtifact]] =
-    defer:
-      // `aiSearch` needs a `Scope` for its HTTP response body; that
-      // scope is local to the AI call (the body is fully materialized
-      // here) so we don't propagate `Scope` out of `search`.
-      val aiResults = ZIO.scoped(aiSearch(symbol)).mapError(e => SearchError(e.message)).tapError: e =>
-        ZIO.logAnnotate(
-          LogAnnotation("symbol", symbol),
-          LogAnnotation("error", e.message),
-        )(ZIO.logError("aiSearch failed"))
-      .run
-      ZIO.logAnnotate(
-        LogAnnotation("symbol", symbol),
-        LogAnnotation("results", aiResults.size.toString),
-      )(ZIO.logInfo("AI search")).run
-      val validatedResults = ZIO.filterPar(aiResults): ga =>
-        MavenCentral.isArtifact(ga.groupId, ga.artifactId).orElseSucceed(false)
-      .run
-      val indexLoad = validatedResults.map:
-        groupArtifact =>
-          Extractor.latest(groupArtifact).flatMap:
-            latest =>
-              indexJavadocContents(MavenCentral.GroupArtifactVersion(groupArtifact.groupId, groupArtifact.artifactId, latest))
-          .ignore
-      ZIO.logAnnotate(
-        LogAnnotation("symbol", symbol),
-        LogAnnotation("artifacts", validatedResults.size.toString),
-      )(ZIO.logInfo("Scheduling index load")).run
+    // `aiSearch` needs a `Scope` for its HTTP response body; that
+    // scope is local to the AI call (the body is fully materialized
+    // here) so we don't propagate `Scope` out of `search`.
+    for
+      aiResults <- ZIO.scoped(aiSearch(symbol)).mapError(e => SearchError(e.message)).tapError: e =>
+                     ZIO.logAnnotate(
+                       LogAnnotation("symbol", symbol),
+                       LogAnnotation("error", e.message),
+                     )(ZIO.logError("aiSearch failed"))
+      _         <- ZIO.logAnnotate(
+                     LogAnnotation("symbol", symbol),
+                     LogAnnotation("results", aiResults.size.toString),
+                   )(ZIO.logInfo("AI search"))
+      validated <- ZIO.filterPar(aiResults)(ga => MavenCentral.isArtifact(ga.groupId, ga.artifactId).orElseSucceed(false))
+      _         <- ZIO.logAnnotate(
+                     LogAnnotation("symbol", symbol),
+                     LogAnnotation("artifacts", validated.size.toString),
+                   )(ZIO.logInfo("Scheduling index load"))
       // This runs inside the search machine's run, whose `Scope` closes when the search
       // returns, and `forkDaemon` inherits it. Nothing here needs a `Scope`
       // (`indexJavadocContents` forks its own daemon, `Extractor.latest` doesn't), so
       // keep it that way: a `Scope` used here would be closed under the daemon.
-      ZIO.collectAllParDiscard(indexLoad).forkDaemon.run
-      validatedResults
+      _         <- ZIO.collectAllParDiscard(validated.map(indexLatest)).forkDaemon
+    yield validated
+
+  private def indexLatest(groupArtifact: MavenCentral.GroupArtifact): ZIO[Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolIndex & SymbolSearchGuard, Nothing, Unit] =
+    Extractor.latest(groupArtifact).flatMap: latest =>
+      indexJavadocContents(MavenCentral.GroupArtifactVersion(groupArtifact.groupId, groupArtifact.artifactId, latest))
+    .ignore
 
   def queryParts(query: String): List[String] =
     query.toLowerCase.split("\\s+").nn.map(_.nn.replaceAll("[^a-z0-9._:-]", "")).toList.filter(_.nonEmpty)
@@ -334,15 +332,15 @@ object SymbolSearch:
 
     private def write(claimed: Claimed): ZIO[SymbolIndex, Throwable, Written | Skipped] =
       val Candidate(gav, symbols) = claimed.candidate
-      defer:
-        val (duration, written) = SymbolIndex.replace(gav, symbols.map(_.fqn)).timed.run
-        ZIO.logAnnotate(
-          LogAnnotation("gav", gav.toString),
-          LogAnnotation("symbols", symbols.size.toString),
-          LogAnnotation("written", written.toString),
-          LogAnnotation("durationMs", duration.toMillis.toString),
-        )(ZIO.logInfo("Updated symbol index")).run
-        if written then Written(gav) else Skipped.Superseded
+      for
+        (duration, written) <- SymbolIndex.replace(gav, symbols.map(_.fqn)).timed
+        _                   <- ZIO.logAnnotate(
+                                 LogAnnotation("gav", gav.toString),
+                                 LogAnnotation("symbols", symbols.size.toString),
+                                 LogAnnotation("written", written.toString),
+                                 LogAnnotation("durationMs", duration.toMillis.toString),
+                               )(ZIO.logInfo("Updated symbol index"))
+      yield if written then Written(gav) else Skipped.Superseded
 
     val machine: StateMachine[SymbolIndex & SymbolSearchGuard, Throwable, Candidate, Written | Skipped] =
       StateMachine.step(compare)
@@ -367,14 +365,15 @@ object SymbolSearch:
     ZIO[Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolIndex & SymbolSearch.SymbolSearchGuard, Nothing, Unit] =
 
     val getContentsAndUpdateIndex =
-      defer:
-        val (parseDuration, contents) = ApiDocs.contents(groupArtifactVersion).timed.run
-        ZIO.logAnnotate(
-          LogAnnotation("gav", groupArtifactVersion.toString),
-          LogAnnotation("symbols", contents.size.toString),
-          LogAnnotation("durationMs", parseDuration.toMillis.toString),
-        )(ZIO.logInfo("Index load parsed")).run
-        SymbolSearch.update(groupArtifactVersion, contents).run
+      for
+        (parseDuration, contents) <- ApiDocs.contents(groupArtifactVersion).timed
+        _                         <- ZIO.logAnnotate(
+                                       LogAnnotation("gav", groupArtifactVersion.toString),
+                                       LogAnnotation("symbols", contents.size.toString),
+                                       LogAnnotation("durationMs", parseDuration.toMillis.toString),
+                                     )(ZIO.logInfo("Index load parsed"))
+        _                         <- SymbolSearch.update(groupArtifactVersion, contents)
+      yield ()
 
     getContentsAndUpdateIndex
       .catchAllCause: cause =>

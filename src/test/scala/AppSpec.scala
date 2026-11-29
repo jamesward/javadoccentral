@@ -3,15 +3,12 @@ import com.jamesward.zio_mavencentral.MavenCentral.given
 import com.jamesward.zio_http_guard.guard.Guard
 import zio.*
 import zio.concurrent.ConcurrentMap
-import zio.direct.*
 import zio.http.*
 import zio.json.*
 import zio.test.*
 
 object AppSpec extends ZIOSpecDefault:
 
-  // Helpers kept outside `defer` bodies: zio-direct disallows mutable `Array`
-  // vals inside a defer clause, so byte work lives in plain methods.
   private def utf8(chunk: Chunk[Byte]): String =
     new String(chunk.toArray, java.nio.charset.StandardCharsets.UTF_8)
   private def sha256Hex(chunk: Chunk[Byte]): String =
@@ -35,16 +32,17 @@ object AppSpec extends ZIOSpecDefault:
         if i % 2 == 0 then Path.root / "com.example.nope" / "crawler-budget" / s"1.0.$i" / "index.html"
         else Path.root / "llms" / "com.example.nope" / "crawler-budget" / s"1.0.$i"
       (path, s"10.9.${i / 250}.${i % 250}")
-    defer:
-      val first = crawlerFetch(Path.root / "org.webjars" / "webjars-locator-core" / "0.52" / "index.html", "10.8.0.1").run
-      ZIO.foreachDiscard(budgetPaths)((path, ip) => crawlerFetch(path, ip)).run
-      val overBudget = crawlerFetch(Path.root / "com.example.nope" / "crawler-budget" / "2.0.0" / "index.html", "10.8.0.2").run
-      val overBudgetLlms = crawlerFetch(Path.root / "llms" / "com.example.nope" / "crawler-budget" / "2.0.1", "10.8.0.4").run
-      val cached = crawlerFetch(Path.root / "org.webjars" / "webjars-locator-core" / "0.52" / "index.html", "10.8.0.2").run
-      val cachedBody = cached.body.asString.run
-      val browser = Web.appWithMiddleware.runZIO(
+    for
+      first          <- crawlerFetch(Path.root / "org.webjars" / "webjars-locator-core" / "0.52" / "index.html", "10.8.0.1")
+      _              <- ZIO.foreachDiscard(budgetPaths)((path, ip) => crawlerFetch(path, ip))
+      overBudget     <- crawlerFetch(Path.root / "com.example.nope" / "crawler-budget" / "2.0.0" / "index.html", "10.8.0.2")
+      overBudgetLlms <- crawlerFetch(Path.root / "llms" / "com.example.nope" / "crawler-budget" / "2.0.1", "10.8.0.4")
+      cached         <- crawlerFetch(Path.root / "org.webjars" / "webjars-locator-core" / "0.52" / "index.html", "10.8.0.2")
+      cachedBody     <- cached.body.asString
+      browser        <- Web.appWithMiddleware.runZIO(
         Request.get(URL(Path.root / "com.example.nope" / "crawler-budget" / "3.0.0" / "index.html")).addHeader(Header.Custom("X-Forwarded-For", "10.8.0.3"))
-      ).run
+      )
+    yield
       assertTrue(
         first.status == Status.Ok,
         overBudget.status == Status.TooManyRequests,
@@ -69,24 +67,27 @@ object AppSpec extends ZIOSpecDefault:
     test("routing"):
       val forwardedForHeader = Header.Custom("X-Forwarded-For", "192.168.1.100")
 
-      defer:
-        val groupIdResp = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root, queryParams = QueryParams("groupId" -> "com.jamesward"))).addHeader(forwardedForHeader)).run
-        val artifactIdResp = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "com.jamesward", queryParams = QueryParams("artifactId" -> "travis-central-test"))).addHeader(forwardedForHeader)).run
-        val versionResp = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "com.jamesward" / "travis-central-test", queryParams = QueryParams("version" -> "0.0.15"))).addHeader(forwardedForHeader)).run
+      for
+        groupIdResp      <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root, queryParams = QueryParams("groupId" -> "com.jamesward"))).addHeader(forwardedForHeader))
+        artifactIdResp   <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "com.jamesward", queryParams = QueryParams("artifactId" -> "travis-central-test"))).addHeader(forwardedForHeader))
+        versionResp      <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "com.jamesward" / "travis-central-test", queryParams = QueryParams("version" -> "0.0.15"))).addHeader(forwardedForHeader))
         // An artifact with no new releases since 2018, so its latest version stays 0.0.15.
-        val latest = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "com.jamesward" / "travis-central-test" / "latest")).addHeader(forwardedForHeader)).run
+        latest           <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "com.jamesward" / "travis-central-test" / "latest")).addHeader(forwardedForHeader))
 
-        val groupIdRedir = Web.appWithMiddleware.runZIO(Request.get(URL((Path.root / "com.jamesward").addTrailingSlash)).addHeader(forwardedForHeader)).run
-        val artifactIdRedir = Web.appWithMiddleware.runZIO(Request.get(URL((Path.root / "com.jamesward" / "travis-central-test").addTrailingSlash)).addHeader(forwardedForHeader)).run
+        groupIdRedir     <- Web.appWithMiddleware.runZIO(Request.get(URL((Path.root / "com.jamesward").addTrailingSlash)).addHeader(forwardedForHeader))
+        artifactIdRedir  <- Web.appWithMiddleware.runZIO(Request.get(URL((Path.root / "com.jamesward" / "travis-central-test").addTrailingSlash)).addHeader(forwardedForHeader))
 
-        val indexPath = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "org.webjars" / "webjars-locator-core" / "0.52" / "index.html")).addHeader(forwardedForHeader)).run
-        val filePath = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "org.webjars" / "webjars-locator-core" / "0.52" / "org" / "webjars" / "package-summary.html")).addHeader(forwardedForHeader)).run
-        val notFoundFilePath = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "org.webjars" / "webjars-locator-core" / "0.52" / "asdf")).addHeader(forwardedForHeader)).run
-        val notFoundGroupId = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "asdfqwerzzxcv")).addHeader(forwardedForHeader)).run
+        indexPath        <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "org.webjars" / "webjars-locator-core" / "0.52" / "index.html")).addHeader(forwardedForHeader))
+        filePath         <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "org.webjars" / "webjars-locator-core" / "0.52" / "org" / "webjars" / "package-summary.html")).addHeader(forwardedForHeader))
+        notFoundFilePath <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "org.webjars" / "webjars-locator-core" / "0.52" / "asdf")).addHeader(forwardedForHeader))
+        notFoundGroupId  <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "asdfqwerzzxcv")).addHeader(forwardedForHeader))
+        emptyPathResp    <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.empty)).addHeader(forwardedForHeader))
+        rootResp         <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root)).addHeader(forwardedForHeader))
 
+      yield
         assertTrue(
-          Web.appWithMiddleware.runZIO(Request.get(URL(Path.empty)).addHeader(forwardedForHeader)).run.status.isSuccess,
-          Web.appWithMiddleware.runZIO(Request.get(URL(Path.root)).addHeader(forwardedForHeader)).run.status.isSuccess,
+          emptyPathResp.status.isSuccess,
+          rootResp.status.isSuccess,
           groupIdResp.status.isRedirection,
           groupIdResp.headers.get(Header.Location).exists(_.url.path == Path.decode("/com.jamesward")),
           artifactIdResp.status.isRedirection,
@@ -119,17 +120,18 @@ object AppSpec extends ZIOSpecDefault:
       // Use a GAV that doesn't exist on Maven Central — the whole point is to prove
       // we never try to download it, returning 304 before any route/download runs.
       val neverDownloadedPath = Path.root / "com.example.nonexistent" / "no-such-artifact" / "99.99.99" / "index.html"
-      defer:
-        val withIfNoneMatch = Web.appWithMiddleware.runZIO(
+      for
+        withIfNoneMatch     <- Web.appWithMiddleware.runZIO(
           Request.get(URL(neverDownloadedPath))
             .addHeader(forwardedForHeader)
             .addHeader(Header.IfNoneMatch.Any)
-        ).run
-        val withIfModifiedSince = Web.appWithMiddleware.runZIO(
+        )
+        withIfModifiedSince <- Web.appWithMiddleware.runZIO(
           Request.get(URL(neverDownloadedPath))
             .addHeader(forwardedForHeader)
             .addHeader(Header.IfModifiedSince(java.time.ZonedDateTime.ofInstant(java.time.Instant.EPOCH, java.time.ZoneOffset.UTC)))
-        ).run
+        )
+      yield
         assertTrue(
           withIfNoneMatch.status == Status.NotModified,
           withIfNoneMatch.header(Header.ETag).isDefined,
@@ -138,17 +140,18 @@ object AppSpec extends ZIOSpecDefault:
         )
     , test("version page for javadoc without index.html"):
       val forwardedForHeader = Header.Custom("X-Forwarded-For", "192.168.1.100")
-      defer:
-        val versionPage = Web.appWithMiddleware.runZIO(
+      for
+        versionPage <- Web.appWithMiddleware.runZIO(
           Request.get(URL(Path.root / "tools.jackson.core" / "jackson-core" / "3.1.1"))
             .addHeader(forwardedForHeader)
             .addHeader(Header.Accept(MediaType.text.html))
-        ).run
-        val filePage = Web.appWithMiddleware.runZIO(
+        )
+        filePage    <- Web.appWithMiddleware.runZIO(
           Request.get(URL(Path.root / "tools.jackson.core" / "jackson-core" / "3.1.1" / "tools.jackson.core" / "tools" / "jackson" / "core" / "tree" / "ArrayTreeNode.html"))
             .addHeader(forwardedForHeader)
-        ).run
-        val body = versionPage.body.asString.run
+        )
+        body        <- versionPage.body.asString
+      yield
         assertTrue(
           versionPage.status.isSuccess,
           body.contains("ArrayTreeNode.html"),
@@ -158,14 +161,15 @@ object AppSpec extends ZIOSpecDefault:
     , test("artifact page: versions, a groupId split across the path, an unknown artifact, an unknown group"):
       val forwardedForHeader = Header.Custom("X-Forwarded-For", "192.168.1.101")
       def get(path: Path) = Web.appWithMiddleware.runZIO(Request.get(URL(path)).addHeader(forwardedForHeader))
-      defer:
-        val versions = get(Path.root / "com.jamesward" / "travis-central-test").run
-        val versionsBody = versions.body.asString.run
-        val splitGroup = get(Path.root / "com" / "jamesward").run
-        val unknownArtifact = get(Path.root / "com.jamesward" / "zzz-no-such-artifact").run
-        val unknownArtifactBody = unknownArtifact.body.asString.run
-        val unknownGroup = get(Path.root / "asdfqwerzzxcv" / "zzz-no-such-artifact").run
-        val unknownGroupBody = unknownGroup.body.asString.run
+      for
+        versions            <- get(Path.root / "com.jamesward" / "travis-central-test")
+        versionsBody        <- versions.body.asString
+        splitGroup          <- get(Path.root / "com" / "jamesward")
+        unknownArtifact     <- get(Path.root / "com.jamesward" / "zzz-no-such-artifact")
+        unknownArtifactBody <- unknownArtifact.body.asString
+        unknownGroup        <- get(Path.root / "asdfqwerzzxcv" / "zzz-no-such-artifact")
+        unknownGroupBody    <- unknownGroup.body.asString
+      yield
         assertTrue(
           versions.status == Status.Ok,
           versionsBody.contains("0.0.15"),
@@ -182,11 +186,12 @@ object AppSpec extends ZIOSpecDefault:
       val forwardedForHeader = Header.Custom("X-Forwarded-For", "192.168.1.102")
       def get(path: Path) =
         Web.appWithMiddleware.runZIO(Request.get(URL(path)).addHeader(forwardedForHeader).addHeader(Header.Accept(MediaType.text.html)))
-      defer:
-        val withIndex = get(Path.root / "org.webjars" / "webjars-locator-core" / "0.52").run
-        val missingVersion = get(Path.root / "com.jamesward" / "travis-central-test" / "99.99.99").run
-        val missingVersionBody = missingVersion.body.asString.run
-        val unknownArtifact = get(Path.root / "asdfqwerzzxcv" / "zzz-no-such-artifact" / "1.0").run
+      for
+        withIndex          <- get(Path.root / "org.webjars" / "webjars-locator-core" / "0.52")
+        missingVersion     <- get(Path.root / "com.jamesward" / "travis-central-test" / "99.99.99")
+        missingVersionBody <- missingVersion.body.asString
+        unknownArtifact    <- get(Path.root / "asdfqwerzzxcv" / "zzz-no-such-artifact" / "1.0")
+      yield
         assertTrue(
           withIndex.status.isRedirection,
           withIndex.headers.get(Header.Location).exists(_.url.path == Path.decode("/org.webjars/webjars-locator-core/0.52/index.html")),
@@ -200,15 +205,16 @@ object AppSpec extends ZIOSpecDefault:
     , test("HEAD behaves like GET but returns no body"):
       val forwardedForHeader = Header.Custom("X-Forwarded-For", "192.168.1.100")
       val assetPath = Path.root / "org.webjars" / "webjars-locator-core" / "0.52" / "org" / "webjars" / "package-summary.html"
-      defer:
-        val getResp = Web.appWithMiddleware.runZIO(
+      for
+        getResp  <- Web.appWithMiddleware.runZIO(
           Request.get(URL(assetPath)).addHeader(forwardedForHeader)
-        ).run
-        val headResp = Web.appWithMiddleware.runZIO(
+        )
+        headResp <- Web.appWithMiddleware.runZIO(
           Request.head(URL(assetPath)).addHeader(forwardedForHeader)
-        ).run
-        val getBody = getResp.body.asString.run
-        val headBody = headResp.body.asString.run
+        )
+        getBody  <- getResp.body.asString
+        headBody <- headResp.body.asString
+      yield
         assertTrue(
           getResp.status.isSuccess,
           headResp.status == getResp.status,
@@ -224,11 +230,12 @@ object AppSpec extends ZIOSpecDefault:
     @@ MavenCentralRetry.aspect
     , test("HEAD /mcp does not return 500"):
       val forwardedForHeader = Header.Custom("X-Forwarded-For", "192.168.1.100")
-      defer:
-        val headResp = Web.appWithMiddleware.runZIO(
+      for
+        headResp <- Web.appWithMiddleware.runZIO(
           Request.head(URL(Path.root / "mcp")).addHeader(forwardedForHeader)
-        ).run
-        val headBody = headResp.body.asString.run
+        )
+        headBody <- headResp.body.asString
+      yield
         assertTrue(
           headResp.status != Status.InternalServerError,
           // GET /mcp returns 405 (MCP is POST-only); HEAD should mirror that.
@@ -237,13 +244,14 @@ object AppSpec extends ZIOSpecDefault:
         )
     , test("GET /mcp serves MCP setup instructions to browsers (Accept: text/html)"):
       val forwardedForHeader = Header.Custom("X-Forwarded-For", "192.168.1.100")
-      defer:
-        val resp = Web.appWithMiddleware.runZIO(
+      for
+        resp <- Web.appWithMiddleware.runZIO(
           Request.get(URL(Path.root / "mcp"))
             .addHeader(forwardedForHeader)
             .addHeader(Header.Accept(MediaType.text.html))
-        ).run
-        val body = resp.body.asString.run
+        )
+        body <- resp.body.asString
+      yield
         assertTrue(
           resp.status.isSuccess,
           resp.header(Header.ContentType).exists(_.renderedValue.contains("text/html")),
@@ -261,18 +269,19 @@ object AppSpec extends ZIOSpecDefault:
         )
     , test("GET /mcp returns 405 to MCP clients (no text/html in Accept)"):
       val forwardedForHeader = Header.Custom("X-Forwarded-For", "192.168.1.100")
-      defer:
         // An MCP client opening the server->client SSE stream sends text/event-stream.
-        val sseResp = Web.appWithMiddleware.runZIO(
+      for
+        sseResp   <- Web.appWithMiddleware.runZIO(
           Request.get(URL(Path.root / "mcp"))
             .addHeader(forwardedForHeader)
             .addHeader("Accept", "application/json, text/event-stream")
-        ).run
+        )
         // A bare request (curl-style, no Accept) must also stay 405.
-        val plainResp = Web.appWithMiddleware.runZIO(
+        plainResp <- Web.appWithMiddleware.runZIO(
           Request.get(URL(Path.root / "mcp")).addHeader(forwardedForHeader)
-        ).run
-        val sseBody = sseResp.body.asString.run
+        )
+        sseBody   <- sseResp.body.asString
+      yield
         assertTrue(
           sseResp.status == Status.MethodNotAllowed,
           plainResp.status == Status.MethodNotAllowed,
@@ -281,11 +290,12 @@ object AppSpec extends ZIOSpecDefault:
         )
     , test("HEAD for unknown path returns 404 like GET (no body)"):
       val forwardedForHeader = Header.Custom("X-Forwarded-For", "192.168.1.100")
-      defer:
-        val headResp = Web.appWithMiddleware.runZIO(
+      for
+        headResp <- Web.appWithMiddleware.runZIO(
           Request.head(URL(Path.root / "asdfqwerzzxcv")).addHeader(forwardedForHeader)
-        ).run
-        val headBody = headResp.body.asString.run
+        )
+        headBody <- headResp.body.asString
+      yield
         assertTrue(
           headResp.status == Status.NotFound,
           headBody.isEmpty,
@@ -293,18 +303,19 @@ object AppSpec extends ZIOSpecDefault:
     @@ MavenCentralRetry.aspect
     , test("badge redirects to shields.io with the latest version"):
       val forwardedForHeader = Header.Custom("X-Forwarded-For", "192.168.1.100")
-      defer:
-        val badge = Web.appWithMiddleware.runZIO(
+      for
+        badge      <- Web.appWithMiddleware.runZIO(
           Request.get(URL(Path.root / "com.jamesward" / "travis-central-test" / "badge.svg")).addHeader(forwardedForHeader)
-        ).run
+        )
         // Unknown artifact -> still a redirect, but to a "not found" badge.
-        val notFound = Web.appWithMiddleware.runZIO(
+        notFound   <- Web.appWithMiddleware.runZIO(
           Request.get(URL(Path.root / "asdfqwerzzxcv" / "no-such-artifact" / "badge.svg")).addHeader(forwardedForHeader)
-        ).run
+        )
 
-        val location   = badge.headers.get(Header.Location).map(_.renderedValue).getOrElse("")
-        val locationNF = notFound.headers.get(Header.Location).map(_.renderedValue).getOrElse("")
+        location   = badge.headers.get(Header.Location).map(_.renderedValue).getOrElse("")
+        locationNF = notFound.headers.get(Header.Location).map(_.renderedValue).getOrElse("")
 
+      yield
         assertTrue(
           badge.status.isRedirection,
           location.startsWith("https://img.shields.io/static/v1?"),
@@ -327,13 +338,14 @@ object AppSpec extends ZIOSpecDefault:
     @@ MavenCentralRetry.aspect
     , test("latest with Accept: application/json returns just the latest version"):
       val forwardedForHeader = Header.Custom("X-Forwarded-For", "192.168.1.100")
-      defer:
-        val resp = Web.appWithMiddleware.runZIO(
+      for
+        resp <- Web.appWithMiddleware.runZIO(
           Request.get(URL(Path.root / "com.jamesward" / "travis-central-test" / "latest"))
             .addHeader(forwardedForHeader)
             .addHeader(Header.Accept(MediaType.application.json))
-        ).run
-        val body = resp.body.asString.run
+        )
+        body <- resp.body.asString
+      yield
         assertTrue(
           resp.status.isSuccess,
           resp.header(Header.ContentType).exists(_.mediaType.matches(MediaType.application.json)),
@@ -344,13 +356,14 @@ object AppSpec extends ZIOSpecDefault:
       // Its own IP: the guard flags it, and the suite shares one guard.
       val prober = Header.Custom("X-Forwarded-For", "192.168.1.200")
       val other = Header.Custom("X-Forwarded-For", "192.168.1.201")
-      defer:
-        val probe = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / ".env")).addHeader(prober)).run
-        val afterProbe = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root)).addHeader(prober)).run
-        val afterProbeBody = afterProbe.body.asString.run
-        val otherClient = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root)).addHeader(other)).run
-        val otherClientBody = otherClient.body.asString.run
+      for
+        probe           <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / ".env")).addHeader(prober))
+        afterProbe      <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root)).addHeader(prober))
+        afterProbeBody  <- afterProbe.body.asString
+        otherClient     <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root)).addHeader(other))
+        otherClientBody <- otherClient.body.asString
 
+      yield
         assertTrue(
           probe.status == Status.NotFound,
           afterProbe.status == Status.Ok,
@@ -372,12 +385,13 @@ object AppSpec extends ZIOSpecDefault:
         Path.root / "mcp" / ".well-known" / "openid-configuration",
         Path.root / ".well-known" / "oauth-protected-resource" / "mcp",
       )
-      defer:
-        ZIO.foreachDiscard(discovery)(path => Web.appWithMiddleware.runZIO(Request.get(URL(path)).addHeader(client))).run
-        val home = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root)).addHeader(client)).run
-        val homeBody = home.body.asString.run
-        val stillProbe = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "mcp" / ".well-known" / ".env")).addHeader(client)).run
+      for
+        _          <- ZIO.foreachDiscard(discovery)(path => Web.appWithMiddleware.runZIO(Request.get(URL(path)).addHeader(client)))
+        home       <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root)).addHeader(client))
+        homeBody   <- home.body.asString
+        stillProbe <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "mcp" / ".well-known" / ".env")).addHeader(client))
 
+      yield
         assertTrue(
           home.status == Status.Ok,
           homeBody.nonEmpty,
@@ -396,34 +410,35 @@ object AppSpec extends ZIOSpecDefault:
       val aid = "zio-http-mcp_3"
       val ver = "0.0.7"
       val indexPath = Path.root / gid / aid / ver / "index.html"
-      defer:
-        val indexResp = Web.appWithMiddleware.runZIO(
+      for
+        indexResp     <- Web.appWithMiddleware.runZIO(
           Request.get(URL(indexPath)).addHeader(forwardedForHeader)
-        ).run
+        )
         // Drain the body so the scope on the response closes (mirroring what a
         // real HTTP client does). Only then does the background indexing fiber
         // see its parent scope release.
-        indexResp.body.asArray.run
+        _             <- indexResp.body.asArray
 
         // Wait up to 30s for the daemon fiber to finish indexing.
-        val groupArtifact = com.jamesward.zio_mavencentral.MavenCentral.GroupArtifact(
+        groupArtifact = com.jamesward.zio_mavencentral.MavenCentral.GroupArtifact(
           com.jamesward.zio_mavencentral.MavenCentral.GroupId(gid),
           com.jamesward.zio_mavencentral.MavenCentral.ArtifactId(aid),
         )
-        SymbolIndex.allGroupArtifacts
+        _             <- SymbolIndex.allGroupArtifacts
           .map(_.contains(groupArtifact))
           .repeatUntil(identity)
           .timeoutFail(new RuntimeException("index never populated"))(30.seconds)
-          .orDie.run
+          .orDie
 
         // Now search for "zio" — should return the artifact.
-        val searchResp = Web.appWithMiddleware.runZIO(
+        searchResp    <- Web.appWithMiddleware.runZIO(
           Request.get(URL(Path.root, queryParams = zio.http.QueryParams("zio" -> "")))
             .addHeader(forwardedForHeader)
             .addHeader(Header.Accept(MediaType.text.markdown))
-        ).run
-        val searchBody = searchResp.body.asString.run
+        )
+        searchBody    <- searchResp.body.asString
 
+      yield
         assertTrue(
           indexResp.status.isSuccess,
           searchResp.status.isSuccess,
@@ -433,22 +448,23 @@ object AppSpec extends ZIOSpecDefault:
 
     , test("agent-readiness endpoints: Content-Signal, MCP server card, homepage Link header"):
       val ff = Header.Custom("X-Forwarded-For", "192.168.1.100")
-      defer:
-        val robotsResp = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "robots.txt")).addHeader(ff)).run
-        val robotsBody = robotsResp.body.asString.run
+      for
+        robotsResp <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "robots.txt")).addHeader(ff))
+        robotsBody <- robotsResp.body.asString
 
-        val cardResp = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / ".well-known" / "mcp" / "server-card.json")).addHeader(ff)).run
-        val cardBody = cardResp.body.asString.run
+        cardResp   <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / ".well-known" / "mcp" / "server-card.json")).addHeader(ff))
+        cardBody   <- cardResp.body.asString
 
-        val homeResp = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root)).addHeader(ff)).run
-        val linkHeader = homeResp.rawHeader("Link")
-        val homeBody = homeResp.body.asString.run
+        homeResp   <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root)).addHeader(ff))
+        linkHeader = homeResp.rawHeader("Link")
+        homeBody   <- homeResp.body.asString
 
         // Agents may probe with HEAD; per RFC 9110 it must return the same
         // headers as GET (minus body). Same handler + headStripBody should do this.
-        val headResp = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root)).copy(method = Method.HEAD).addHeader(ff)).run
-        val headBody = headResp.body.asString.run
+        headResp   <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root)).copy(method = Method.HEAD).addHeader(ff))
+        headBody   <- headResp.body.asString
 
+      yield
         assertTrue(
           // (1) Content Signals declared in robots.txt -> reaches "Bot-Aware"
           robotsResp.status.isSuccess,
@@ -483,20 +499,21 @@ object AppSpec extends ZIOSpecDefault:
 
     , test("agent skills: /SKILL.md and discovery index with a matching digest"):
       val ff = Header.Custom("X-Forwarded-For", "192.168.1.100")
-      defer:
-        val skillResp  = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "SKILL.md")).addHeader(ff)).run
-        val skillChunk = skillResp.body.asChunk.run
-        val skillBody  = utf8(skillChunk)
+      for
+        skillResp  <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "SKILL.md")).addHeader(ff))
+        skillChunk <- skillResp.body.asChunk
+        skillBody  = utf8(skillChunk)
 
-        val idxResp = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / ".well-known" / "agent-skills" / "index.json")).addHeader(ff)).run
-        val idxBody = idxResp.body.asString.run
+        idxResp    <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / ".well-known" / "agent-skills" / "index.json")).addHeader(ff))
+        idxBody    <- idxResp.body.asString
 
-        val llmsResp = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "llms.txt")).addHeader(ff)).run
-        val llmsBody = llmsResp.body.asString.run
+        llmsResp   <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "llms.txt")).addHeader(ff))
+        llmsBody   <- llmsResp.body.asString
 
         // Independently recompute the digest of the served SKILL.md bytes.
-        val digest = sha256Hex(skillChunk)
+        digest     = sha256Hex(skillChunk)
 
+      yield
         assertTrue(
           // /SKILL.md is a valid Agent Skill (markdown + required frontmatter)
           skillResp.status.isSuccess,
@@ -525,65 +542,66 @@ object AppSpec extends ZIOSpecDefault:
       val gid = "org.webjars"
       val aid = "webjars-locator-core"
       val ver = "0.52"
-      defer:
         // Deterministic index data for both search endpoints; no inference needed.
-        val seededGav = MavenCentral.GroupArtifactVersion(
-          MavenCentral.GroupId("com.example"),
-          MavenCentral.ArtifactId("api-fixture"),
-          MavenCentral.Version("1.0.0"),
-        )
-        SymbolSearch.update(
+      val seededGav = MavenCentral.GroupArtifactVersion(
+        MavenCentral.GroupId("com.example"),
+        MavenCentral.ArtifactId("api-fixture"),
+        MavenCentral.Version("1.0.0"),
+      )
+      for
+        _                    <- SymbolSearch.update(
           seededGav,
           Set(Extractor.Content("com/example/ApiFixture.html", false, "com.example.ApiFixture", "class ApiFixture", "class", "")),
-        ).run
+        )
 
-        val latestResp = Web.appWithMiddleware.runZIO(Request.get(apiUrl(
+        latestResp           <- Web.appWithMiddleware.runZIO(Request.get(apiUrl(
           "latest-version", "groupId" -> "org.webjars", "artifactId" -> "jquery",
-        )).addHeader(ff)).run
-        val latestBody = latestResp.body.asString.run
+        )).addHeader(ff))
+        latestBody           <- latestResp.body.asString
 
-        val indexResp = Web.appWithMiddleware.runZIO(Request.get(apiUrl(
+        indexResp            <- Web.appWithMiddleware.runZIO(Request.get(apiUrl(
           "javadoc-index", "groupId" -> gid, "artifactId" -> aid, "version" -> ver,
-        )).addHeader(ff)).run
-        val indexBody = indexResp.body.asString.run
+        )).addHeader(ff))
+        indexBody            <- indexResp.body.asString
 
-        val listResp = Web.appWithMiddleware.runZIO(Request.get(apiUrl(
+        listResp             <- Web.appWithMiddleware.runZIO(Request.get(apiUrl(
           "list-javadoc-symbols", "groupId" -> gid, "artifactId" -> aid, "version" -> ver,
-        )).addHeader(ff)).run
-        val listBody = listResp.body.asString.run
+        )).addHeader(ff))
+        listBody             <- listResp.body.asString
 
-        val symbolResp = Web.appWithMiddleware.runZIO(Request.get(apiUrl(
+        symbolResp           <- Web.appWithMiddleware.runZIO(Request.get(apiUrl(
           "javadoc-symbol", "groupId" -> gid, "artifactId" -> aid,
           "version" -> ver, "link" -> "index.html",
-        )).addHeader(ff)).run
-        val symbolBody = symbolResp.body.asString.run
+        )).addHeader(ff))
+        symbolBody           <- symbolResp.body.asString
 
-        val sourceListResp = Web.appWithMiddleware.runZIO(Request.get(apiUrl(
+        sourceListResp       <- Web.appWithMiddleware.runZIO(Request.get(apiUrl(
           "list-source-files", "groupId" -> gid, "artifactId" -> aid, "version" -> ver,
-        )).addHeader(ff)).run
-        val sourceListBody = sourceListResp.body.asString.run
-        val sourceFiles = ZIO.fromEither(sourceListBody.fromJson[List[zio.json.ast.Json.Obj]])
-          .orDieWith(message => new RuntimeException(message)).run
-        val sourcePaths = sourceFiles.flatMap(_.get("link").flatMap(_.asString))
-        val sourceLink = ZIO.fromOption(sourcePaths.find(path => path.endsWith(".java") || path.endsWith(".scala")))
-          .orDieWith(_ => new RuntimeException("sources jar contained no Java/Scala source file")).run
+        )).addHeader(ff))
+        sourceListBody       <- sourceListResp.body.asString
+        sourceFiles          <- ZIO.fromEither(sourceListBody.fromJson[List[zio.json.ast.Json.Obj]])
+          .orDieWith(message => new RuntimeException(message))
+        sourcePaths          = sourceFiles.flatMap(_.get("link").flatMap(_.asString))
+        sourceLink           <- ZIO.fromOption(sourcePaths.find(path => path.endsWith(".java") || path.endsWith(".scala")))
+          .orDieWith(_ => new RuntimeException("sources jar contained no Java/Scala source file"))
 
-        val sourceResp = Web.appWithMiddleware.runZIO(Request.get(apiUrl(
+        sourceResp           <- Web.appWithMiddleware.runZIO(Request.get(apiUrl(
           "source-file", "groupId" -> gid, "artifactId" -> aid,
           "version" -> ver, "link" -> sourceLink,
-        )).addHeader(ff)).run
-        val sourceBody = sourceResp.body.asString.run
+        )).addHeader(ff))
+        sourceBody           <- sourceResp.body.asString
 
-        val searchResp = Web.appWithMiddleware.runZIO(Request.get(apiUrl(
+        searchResp           <- Web.appWithMiddleware.runZIO(Request.get(apiUrl(
           "search-artifacts", "query" -> "api-fixture",
-        )).addHeader(ff)).run
-        val searchBody = searchResp.body.asString.run
+        )).addHeader(ff))
+        searchBody           <- searchResp.body.asString
 
-        val symbolToArtifactResp = Web.appWithMiddleware.runZIO(Request.get(apiUrl(
+        symbolToArtifactResp <- Web.appWithMiddleware.runZIO(Request.get(apiUrl(
           "symbol-to-artifact", "query" -> "com.example.ApiFixture",
-        )).addHeader(ff)).run
-        val symbolToArtifactBody = symbolToArtifactResp.body.asString.run
+        )).addHeader(ff))
+        symbolToArtifactBody <- symbolToArtifactResp.body.asString
 
+      yield
         assertTrue(
           // The old global redirect middleware would turn this into a redirect;
           // 200 proves /api query params reach the Endpoint decoder.
@@ -609,16 +627,17 @@ object AppSpec extends ZIOSpecDefault:
 
     , test("OpenAPI, SwaggerUI, and RFC 9264 API catalog describe the REST API"):
       val ff = Header.Custom("X-Forwarded-For", "192.168.1.100")
-      defer:
-        val openApiResp = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "openapi.json")).addHeader(ff)).run
-        val openApiBody = openApiResp.body.asString.run
+      for
+        openApiResp <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "openapi.json")).addHeader(ff))
+        openApiBody <- openApiResp.body.asString
 
-        val swaggerResp = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "api" / "doc")).addHeader(ff)).run
-        val swaggerBody = swaggerResp.body.asString.run
+        swaggerResp <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "api" / "doc")).addHeader(ff))
+        swaggerBody <- swaggerResp.body.asString
 
-        val catalogResp = Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / ".well-known" / "api-catalog")).addHeader(ff)).run
-        val catalogBody = catalogResp.body.asString.run
+        catalogResp <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / ".well-known" / "api-catalog")).addHeader(ff))
+        catalogBody <- catalogResp.body.asString
 
+      yield
         assertTrue(
           openApiResp.status.isSuccess,
           openApiResp.header(Header.ContentType).exists(_.renderedValue.contains("application/json")),
