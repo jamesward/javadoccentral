@@ -98,6 +98,8 @@ libraryDependencies ++= Seq(
   // Source-derived docs when a library publishes no (or an empty) javadoc jar
   // (`SourceDocs`). Parsers only: neither compiles, resolves or runs the code.
   "com.github.javaparser" % "javaparser-core" % "3.28.2",
+  // Renders their stored markdown on the browse pages (`SourceDocsPages`), HTML escaped.
+  "org.commonmark" % "commonmark" % "0.33.0",
   // The 2.13 build: zio-mavencentral and zio-http-guard still depend on zio-direct,
   // whose quill-util → scalafmt brings scalameta_2.13, and _3 and _2.13 builds of one
   // library can't share a classpath. Its sourcecode_2.13 is left out for the

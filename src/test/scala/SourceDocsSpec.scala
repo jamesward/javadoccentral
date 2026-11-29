@@ -1,4 +1,5 @@
 import SourceDocs.{Declaration, Kind, Member}
+import com.jamesward.zio_mavencentral.MavenCentral.{ArtifactId, GroupArtifactVersion, GroupId, Version}
 import zio.test.*
 
 /** The source parsers on fixed inputs: no network, no database. */
@@ -206,6 +207,27 @@ object SourceDocsSpec extends ZIOSpecDefault:
         legacy.exists(l => l.kind == Kind.Trait && l.signature == "trait Legacy" && l.doc.contains("A Scala 2 trait.")),
         legacy.toList.flatMap(_.members.map(_.name)) == List("run", "help"),
         member(find(decls, "com.example.legacy.legacy"), "Id").exists(m => m.kind == Kind.Type && m.doc.contains("An alias.")),
+      )
+    ,
+    test("HTML pages: doc markdown renders, but its raw HTML is escaped and script links are dropped"):
+      val html = SourceDocsPages.markdownHtml("Use **this**.\n\n<script>alert(1)</script>\n\nSee [x](javascript:alert(1)) and [ok](https://example.com).")
+      val hostile = Declaration(
+        "com.example.Evil", Kind.Class, "class Evil<img src=x onerror=alert(1)>", "Evil.java", 1,
+        Some("<iframe src=\"https://evil.example\"></iframe>"),
+        List(Member(Kind.Method, "<b>m</b>", "void m()", 2, None)),
+      )
+      val page = SourceDocsPages.declaration(GroupArtifactVersion(GroupId("com.example"), ArtifactId("evil"), Version("1.0")), hostile).encode.toString
+      assertTrue(
+        html.contains("<strong>this</strong>"),
+        !html.contains("<script"),
+        html.contains("&lt;script&gt;"),
+        !html.contains("href=\"javascript:"),
+        html.contains("<a rel=\"nofollow\" href=\"\">x</a>"),
+        html.contains("<a rel=\"nofollow\" href=\"https://example.com\">ok</a>"),
+        !page.contains("<img"),
+        !page.contains("<iframe"),
+        !page.contains("<b>m</b>"),
+        page.contains("class Evil&lt;img src=x onerror=alert(1)&gt;"),
       )
     ,
     test("files that aren't Java or Scala, or don't parse, give nothing"):

@@ -86,16 +86,24 @@ object ApiDocs:
     Extractor.javadocSymbolContents(gav, link, Extractor.LinkBase.Jar).catchSome:
       case missing @ (_: MavenCentral.NotFoundError | _: Extractor.EmptyJar | _: Extractor.JavadocFileNotFound)
           if SourceDocs.idOf(link).isDefined =>
-        sourcePage(gav, link, missing)
+        declaration(gav, link).flatMap:
+          case Some(found) => ZIO.succeed(SourceDocs.renderDeclaration(coordinates(gav), found))
+          case None        => ZIO.fail(missing)
 
-  private def sourcePage(gav: GroupArtifactVersion, link: String, missing: PageError): ZIO[Env, PageError, String] =
-    run(gav).flatMap:
-      case FromSources(_, declarations) =>
-        // Only a listed id is looked up: an unknown link is a missing page.
-        val listed = SourceDocs.idOf(link).filter(id => declarations.exists(_.id == id))
-        ZIO.foreach(listed)(SourceDocsStore.declaration(gav, _)).map(_.flatten).someOrFail(Extractor.JavadocFileNotFound(gav, link))
-          .map(SourceDocs.renderDeclaration(coordinates(gav), _))
-      case _ => ZIO.fail(missing)
+  /**
+   * The declaration a `source-docs/…` link names, when the version's docs are read from its
+   * sources. `None` when they aren't (the javadoc jar is usable, or there are no docs), so
+   * the link is an ordinary jar path. Only a listed id is looked up: an unknown one is a
+   * missing page, not a re-parse.
+   */
+  def declaration(gav: GroupArtifactVersion, link: String): ZIO[Env, Extractor.JarError | Extractor.JavadocFileNotFound, Option[SourceDocs.Declaration]] =
+    ZIO.foreach(SourceDocs.idOf(link)): id =>
+      run(gav).flatMap:
+        case FromSources(_, declarations) if declarations.exists(_.id == id) =>
+          SourceDocsStore.declaration(gav, id).someOrFail(Extractor.JavadocFileNotFound(gav, link)).asSome
+        case FromSources(_, _) => ZIO.fail(Extractor.JavadocFileNotFound(gav, link))
+        case _                 => ZIO.none
+    .map(_.flatten)
 
   /** The overview: the javadoc jar's index page, or one listing the declarations read
    *  from the sources when there's no usable javadoc jar. */

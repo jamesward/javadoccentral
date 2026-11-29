@@ -62,6 +62,8 @@ object UI:
     html(
       head(
         (Seq[Html](
+          // Without it browsers guess Latin-1, and a "·" shows as "Â·".
+          meta(charsetAttr := "utf-8"),
           title(heading),
           link(relAttr := "icon", hrefAttr := "/favicon.ico", sizesAttr := "any"),
           link(relAttr := "icon", hrefAttr := "/favicon.png", typeAttr := "image/png"),

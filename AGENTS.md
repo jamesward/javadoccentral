@@ -689,8 +689,15 @@ is read from the sources jar instead:
   `Extractor` directly. A declaration's `link` is `source-docs/<fqn>` (`$` suffix
   for a Scala object, which can share its companion's fqn); `page` only falls back
   for such links, and an unknown one is `JavadocFileNotFound`, not a re-parse.
-  `/llms` links them to `/api/javadoc-symbol`. The browse HTML pages don't show
-  them yet.
+  `/llms` links them to `/api/javadoc-symbol`.
+- Browse pages (`SourceDocsPages`): `VersionPage` checks the sources before "empty"
+  or "no javadoc" (`SourceDocsIndex`, declarations by package), and
+  `/{g}/{a}/{v}/source-docs/{id}` renders a declaration (`Web.sourceDocResponse`; markdown
+  for `Accept: text/markdown`; a version with a usable javadoc jar serves that path
+  from the jar). Doc markdown becomes HTML through commonmark with `escapeHtml` and
+  `sanitizeUrls`: the comments come from untrusted jars, so raw HTML is shown as
+  text and `javascript:` links are emptied (`SourceDocsSpec` checks hostile input).
+  Everything else goes through the template DSL, which escapes text.
 - scalameta is the **2.13 build** (`CrossVersion.for3Use2_13`): the zio-direct that
   `zio-mavencentral` and `zio-http-guard` bring (via quill-util → scalafmt) puts
   `scalameta_2.13` on the classpath, and a `_3` and a `_2.13` build can't coexist.

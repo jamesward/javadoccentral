@@ -193,6 +193,40 @@ object SourceDocsFallbackSpec extends ZIOSpecDefault:
         )
     @@ MavenCentralRetry.aspect,
 
+    test("browse: the version page lists the declarations, each with an HTML page"):
+      val base = Path.root / "io.circe" / "circe-core_3" / "0.15.0-M1"
+      for
+        (version, index)    <- get(URL(base))
+        (page, html)        <- get(URL(base / "source-docs" / "io.circe.Json"))
+        (obj, objHtml)      <- get(URL(base / "source-docs" / "io.circe.Json$"))
+        (markdown, md)      <- Web.appWithMiddleware.runZIO(
+                                 Request.get(URL(base / "source-docs" / "io.circe.Json")).addHeader(ff).addHeader(Header.Accept(MediaType.text.markdown))
+                               ).flatMap(r => r.body.asString.orDie.map(r -> _))
+        (unknown, _)        <- get(URL(base / "source-docs" / "io.circe.NoSuchThing"))
+        (missingJar, log4j) <- get(URL(Path.root / "org.apache.logging.log4j" / "log4j-api" / "3.0.0-beta2"))
+      yield assertTrue(
+        version.status == Status.Ok,
+        index.contains("no usable javadoc jar"),
+        index.contains("<h2>io.circe</h2>"),
+        index.contains("href=\"/io.circe/circe-core_3/0.15.0-M1/source-docs/io.circe.Json\""),
+        index.contains("href=\"/io.circe/circe-core_3/0.15.0-M1/source-docs/io.circe.Json$\""),
+        page.status == Status.Ok,
+        page.header(Header.ContentType).exists(_.mediaType.matches(MediaType.text.html)),
+        html.contains("<h2>class io.circe.Json</h2>"),
+        html.contains("A data type representing possible JSON values."),
+        html.contains("<h3 id=\"member-"),
+        html.contains("noSpaces"),
+        html.contains("io/circe/Json.scala"),
+        obj.status == Status.Ok,
+        objHtml.contains("<h2>object io.circe.Json</h2>"),
+        markdown.status == Status.Ok,
+        md.startsWith("# class io.circe.Json"),
+        unknown.status == Status.NotFound,
+        missingJar.status == Status.Ok,
+        log4j.contains("/org.apache.logging.log4j/log4j-api/3.0.0-beta2/source-docs/org.apache.logging.log4j.LogManager"),
+      )
+    @@ MavenCentralRetry.aspect,
+
     test("symbol search finds a class read from the sources"):
       for
         contents <- ApiDocs.contents(log4j)

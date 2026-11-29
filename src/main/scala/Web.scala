@@ -171,10 +171,13 @@ object Web:
    * {{{
    * Open ──▶ IndexPage                        (redirect to its index.html)
    *   ├──▶ NoIndex ──▶ FileList               (its pages, with the artifact's versions)
+   *   ├──▶ NoPages (an empty jar) ──▶ SourceDocsIndex | EmptyJavadoc
    *   ├──(error: upstream unavailable)──▶ Unavailable
    *   ├──(error: too many jar fetches)──▶ Busy
-   *   └──(error: no such version or jar)──▶ NoJavadoc ──▶ MissingVersion | NoSuchArtifact
+   *   └──(error: no such version or jar)──▶ NoJavadoc ──▶ SourceDocsIndex
+   *                                           └──▶ NoSources ──▶ MissingVersion | NoSuchArtifact
    * }}}
+   * `SourceDocsIndex` lists the declarations read from the sources jar (`SourceDocsStore`).
    * Every failure is an error edge, so the machine can't fail.
    */
   object VersionPage:
@@ -186,11 +189,15 @@ object Web:
     private case class NoPages(gav: MavenCentral.GroupArtifactVersion)
     /** The version or its javadoc jar doesn't exist. */
     private case class NoJavadoc(gav: MavenCentral.GroupArtifactVersion)
+    /** No javadoc jar, and no Java or Scala sources to read instead. */
+    private case class NoSources(gav: MavenCentral.GroupArtifactVersion)
 
     case class IndexPage private[VersionPage] (gav: MavenCentral.GroupArtifactVersion)
     case class FileList private[VersionPage] (gav: MavenCentral.GroupArtifactVersion, versions: Seq[MavenCentral.Version], files: ::[String])
     /** The javadoc jar exists but documents nothing: the page points at the sources instead. */
     case class EmptyJavadoc private[VersionPage] (gav: MavenCentral.GroupArtifactVersion, versions: Seq[MavenCentral.Version])
+    /** No usable javadoc jar, but declarations read from the sources jar. */
+    case class SourceDocsIndex private[VersionPage] (gav: MavenCentral.GroupArtifactVersion, versions: Seq[MavenCentral.Version], declarations: ::[SourceDocs.Summary])
     case class Unavailable private[VersionPage] (gav: MavenCentral.GroupArtifactVersion)
     /** javadocs.dev is fetching too many other jars to fetch this one now. */
     case class Busy private[VersionPage] (gav: MavenCentral.GroupArtifactVersion)
@@ -198,7 +205,9 @@ object Web:
     /** Not even the artifact's versions can be listed: its artifact page explains. */
     case class NoSuchArtifact private[VersionPage] (gav: MavenCentral.GroupArtifactVersion)
 
-    type Page = IndexPage | FileList | EmptyJavadoc | Unavailable | Busy | MissingVersion | NoSuchArtifact
+    type Page = IndexPage | FileList | EmptyJavadoc | SourceDocsIndex | Unavailable | Busy | MissingVersion | NoSuchArtifact
+
+    type Env = MavenCache & Extractor.JavadocCache & SourceDocsStore.Env
 
     private def open(open: Open): ZIO[MavenCache & Client & MavenCentralRepo & Extractor.JavadocCache, Nothing, IndexPage | NoIndex | NoPages | Unavailable | Busy | NoJavadoc] =
       val gav = open.gav
@@ -224,27 +233,47 @@ object Web:
       MavenCache.versions(gav.noVersion).orElseSucceed(Seq.empty)
         .map(FileList(gav, _, noIndex.files))
 
-    private def noPages(noPages: NoPages): ZIO[MavenCache & MavenCentralRepo, Nothing, EmptyJavadoc] =
-      val gav = noPages.gav
+    private def versions(gav: MavenCentral.GroupArtifactVersion): ZIO[MavenCache & MavenCentralRepo, Nothing, Seq[MavenCentral.Version]] =
       MavenCache.versions(gav.noVersion).orElseSucceed(Seq.empty)
-        .map(EmptyJavadoc(gav, _))
 
-    private def noJavadoc(noJavadoc: NoJavadoc): ZIO[MavenCache & MavenCentralRepo, Nothing, MissingVersion | NoSuchArtifact | Unavailable] =
-      val gav = noJavadoc.gav
+    /** The declarations read from the sources jar, if any; busy / unreachable as states. */
+    private def fromSources[A](gav: MavenCentral.GroupArtifactVersion, otherwise: => ZIO[Env, Nothing, A]): ZIO[Env, Nothing, SourceDocsIndex | Busy | Unavailable | A] =
+      SourceDocsStore.parsed(gav).foldZIO(
+        {
+          case _: Extractor.JarBusy                 => ZIO.succeed(Busy(gav))
+          case _: JarCache.UpstreamUnavailableError => ZIO.succeed(Unavailable(gav))
+          case _                                    => otherwise
+        },
+        {
+          case Some(first :: rest) => versions(gav).map(SourceDocsIndex(gav, _, ::(first, rest)))
+          case _                   => otherwise
+        },
+      )
+
+    private def noPages(noPages: NoPages): ZIO[Env, Nothing, SourceDocsIndex | EmptyJavadoc | Busy | Unavailable] =
+      val gav = noPages.gav
+      fromSources(gav, versions(gav).map(EmptyJavadoc(gav, _)))
+
+    private def noJavadoc(noJavadoc: NoJavadoc): ZIO[Env, Nothing, SourceDocsIndex | NoSources | Busy | Unavailable] =
+      fromSources(noJavadoc.gav, ZIO.succeed(NoSources(noJavadoc.gav)))
+
+    private def noSources(noSources: NoSources): ZIO[MavenCache & MavenCentralRepo, Nothing, MissingVersion | NoSuchArtifact | Unavailable] =
+      val gav = noSources.gav
       // The version may be newer than the cached list: refresh it if so.
       MavenCache.versionsIncluding(gav.noVersion, gav.version).map(versions => MissingVersion(gav, versions))
         .catchAll:
           case _: MavenCentral.GroupIdOrArtifactIdNotFoundError => ZIO.succeed(NoSuchArtifact(gav))
           case _: MavenCache.Unavailable                        => ZIO.succeed(Unavailable(gav))
 
-    val machine: StateMachine[MavenCache & Client & MavenCentralRepo & Extractor.JavadocCache, Nothing, Open, Page] =
+    val machine: StateMachine[Env, Nothing, Open, Page] =
       StateMachine.step(open)
         .on[NoIndex, IndexPage | NoPages | Unavailable | Busy | NoJavadoc](StateMachine.step(listFiles))
         .on[NoPages, FileList | IndexPage | Unavailable | Busy | NoJavadoc](StateMachine.step(noPages))
-        .on[NoJavadoc, FileList | EmptyJavadoc | IndexPage | Unavailable | Busy](StateMachine.step(noJavadoc))
+        .on[NoJavadoc, FileList | EmptyJavadoc | SourceDocsIndex | IndexPage | Unavailable | Busy](StateMachine.step(noJavadoc))
+        .on[NoSources, FileList | EmptyJavadoc | SourceDocsIndex | IndexPage | Unavailable | Busy](StateMachine.step(noSources))
         .named("version-page")
 
-    def run(gav: MavenCentral.GroupArtifactVersion): ZIO[MavenCache & Client & MavenCentralRepo & Extractor.JavadocCache, Nothing, Page] =
+    def run(gav: MavenCentral.GroupArtifactVersion): ZIO[Env, Nothing, Page] =
       machine.run(Open(gav)).mapError(_.error)
 
     def render(page: Page): Response =
@@ -255,6 +284,8 @@ object Web:
           Response.html(UI.page("javadocs.dev", UI.javadocFileList(gav.groupId, gav.artifactId, gav.version, versions, files)))
         case EmptyJavadoc(gav, versions) =>
           Response.html(UI.page("javadocs.dev", UI.emptyJavadoc(gav.groupId, gav.artifactId, gav.version, versions)))
+        case SourceDocsIndex(gav, versions, declarations) =>
+          Response.html(UI.page(s"${gav.groupId}:${gav.artifactId} ${gav.version}", SourceDocsPages.index(gav, versions, declarations)))
         case Unavailable(_) =>
           upstreamUnavailable
         case Busy(_) =>
@@ -409,30 +440,54 @@ object Web:
             ZIO.succeed:
               Response.redirect(URL(groupArtifactVersion.toPath))
     else
-      // Small entries are served from memory and big ones streamed (see
-      // `Extractor.javadocEntry`). Either way the response has a
-      // Content-Length, and a missing entry is a 404 before anything is sent.
-      val responseEffect =
-        ZIO.when(file.toString == "index.html")(SymbolSearch.indexJavadocContents(groupArtifactVersion)) // update the cache
-          *> Extractor.javadocEntry(groupArtifactVersion, file.toString).map: entry =>
-            Response(
-              body    = entry match
-                case Extractor.Entry.InMemory(bytes)       => Body.fromChunk(bytes)
-                case Extractor.Entry.Streamed(size, bytes) => Body.fromStream(bytes, size),
-              headers = Headers(Header.ContentType(contentTypeFor(file.toString))),
-            )
-        .catchAll:
-          case _: JarCache.UpstreamUnavailableError =>
-            ZIO.succeed(upstreamUnavailable)
-          case _: Extractor.JarBusy =>
-            ZIO.succeed(busy)
-          case _: MavenCentral.NotFoundError | _: JarCache.UpstreamCorruptError =>
-            ZIO.succeed:
-              Response.redirect(URL(groupArtifactVersion.toPath))
-          case _: Extractor.JavadocFileNotFound =>
-            ZIO.succeed:
-              Response.notFound((groupArtifactVersion.toPath ++ file).toString)
-      Handler.fromFunctionZIO[(MavenCentral.GroupId, MavenCentral.ArtifactId, MavenCentral.Version, Path, Request)](_ => responseEffect)
+      val response =
+        if SourceDocs.idOf(file.toString).isDefined then sourceDocResponse(groupArtifactVersion, file, request)
+        else jarEntryResponse(groupArtifactVersion, file)
+      Handler.fromFunctionZIO[(MavenCentral.GroupId, MavenCentral.ArtifactId, MavenCentral.Version, Path, Request)](_ => response)
+
+  /** A jar entry, served as is. Small entries are served from memory and big ones streamed
+   *  (see `Extractor.javadocEntry`). Either way the response has a Content-Length, and a
+   *  missing entry is a 404 before anything is sent. */
+  private def jarEntryResponse(groupArtifactVersion: MavenCentral.GroupArtifactVersion, file: Path):
+      ZIO[Client & MavenCentralRepo & SymbolIndex & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolSearch.SymbolSearchGuard, Nothing, Response] =
+    ZIO.when(file.toString == "index.html")(SymbolSearch.indexJavadocContents(groupArtifactVersion)) // update the cache
+      *> Extractor.javadocEntry(groupArtifactVersion, file.toString).map: entry =>
+        Response(
+          body    = entry match
+            case Extractor.Entry.InMemory(bytes)       => Body.fromChunk(bytes)
+            case Extractor.Entry.Streamed(size, bytes) => Body.fromStream(bytes, size),
+          headers = Headers(Header.ContentType(contentTypeFor(file.toString))),
+        )
+    .catchAll:
+      case _: JarCache.UpstreamUnavailableError =>
+        ZIO.succeed(upstreamUnavailable)
+      case _: Extractor.JarBusy =>
+        ZIO.succeed(busy)
+      case _: MavenCentral.NotFoundError | _: JarCache.UpstreamCorruptError =>
+        ZIO.succeed:
+          Response.redirect(URL(groupArtifactVersion.toPath))
+      case _: Extractor.JavadocFileNotFound =>
+        ZIO.succeed:
+          Response.notFound((groupArtifactVersion.toPath ++ file).toString)
+
+  /** A declaration read from the sources (`/{g}/{a}/{v}/source-docs/{id}`), as HTML or, when
+   *  asked for, markdown; the jar entry of that path when the version's javadoc is usable. */
+  private def sourceDocResponse(groupArtifactVersion: MavenCentral.GroupArtifactVersion, file: Path, request: Request):
+      ZIO[Client & MavenCentralRepo & SymbolIndex & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolSearch.SymbolSearchGuard, Nothing, Response] =
+    ApiDocs.declaration(groupArtifactVersion, file.toString).foldZIO(
+      {
+        case _: JarCache.UpstreamUnavailableError => ZIO.succeed(upstreamUnavailable)
+        case _: Extractor.JarBusy                 => ZIO.succeed(busy)
+        case _                                    => ZIO.succeed(Response.notFound((groupArtifactVersion.toPath ++ file).toString))
+      },
+      {
+        case Some(declaration) if acceptsMarkdown(request) =>
+          ZIO.succeed(markdownResponse(SourceDocs.renderDeclaration(s"${groupArtifactVersion.groupId}:${groupArtifactVersion.artifactId}:${groupArtifactVersion.version}", declaration)))
+        case Some(declaration) =>
+          ZIO.succeed(Response.html(UI.page(declaration.fqn, SourceDocsPages.declaration(groupArtifactVersion, declaration))))
+        case None => jarEntryResponse(groupArtifactVersion, file)
+      },
+    )
 
   /** Shields.io static-badge URL for a label/message/color triple. The
    *  label and message are URL-encoded so `.`, `+`, `-`, and other
