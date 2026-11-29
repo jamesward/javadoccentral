@@ -337,10 +337,9 @@ An effectful branch is an effect per branch (`cond.flatMap(c => if c then a else
 (`SymbolIndexSpec`'s `finds` checks a list of lookups at once). Align the `<-` / `=`
 of a `for`'s enumerators.
 
-zio-direct is still on the classpath transitively: `zio-mavencentral` (0.18.0) and
-`zio-http-guard` (0.3.0) use it, and their compiled code calls its runtime
-(`zio.direct.ZioMonad`), so it can't be excluded until they drop it and are
-republished. Don't import it here.
+zio-direct is off the classpath entirely since `zio-mavencentral` 0.19.0 and
+`zio-http-guard` 0.4.0 dropped it (they used to bring it, and with it quill-util,
+scalafmt and `scalameta_2.13`). Keep it that way when bumping them.
 
 ### Scala 3 Syntax
 
@@ -698,13 +697,11 @@ is read from the sources jar instead:
   `sanitizeUrls`: the comments come from untrusted jars, so raw HTML is shown as
   text and `javascript:` links are emptied (`SourceDocsSpec` checks hostile input).
   Everything else goes through the template DSL, which escapes text.
-- scalameta is the **2.13 build** (`CrossVersion.for3Use2_13`): the zio-direct that
-  `zio-mavencentral` and `zio-http-guard` bring (via quill-util → scalafmt) puts
-  `scalameta_2.13` on the classpath, and a `_3` and a `_2.13` build can't coexist.
-  Depending on the `scalameta` umbrella module moves the whole family to one
-  version (4.4.29 → 4.17.4). Its `sourcecode_2.13` is excluded for the
-  `sourcecode_3` already present. Once both libraries drop zio-direct, depend on
-  `"org.scalameta" %% "parsers"` instead.
+- scalameta is `"org.scalameta" %% "scalameta"` (the Scala 3 build). The umbrella
+  module, not `parsers` alone: `Input` and `.syntax` live there. Before the
+  libraries dropped zio-direct this had to be the 2.13 build, because zio-direct's
+  scalafmt brought `scalameta_2.13` and two builds of one library can't share a
+  classpath.
 
 ### Maven Central access
 

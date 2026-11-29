@@ -100,13 +100,7 @@ libraryDependencies ++= Seq(
   "com.github.javaparser" % "javaparser-core" % "3.28.2",
   // Renders their stored markdown on the browse pages (`SourceDocsPages`), HTML escaped.
   "org.commonmark" % "commonmark" % "0.33.0",
-  // The 2.13 build: zio-mavencentral and zio-http-guard still depend on zio-direct,
-  // whose quill-util → scalafmt brings scalameta_2.13, and _3 and _2.13 builds of one
-  // library can't share a classpath. Its sourcecode_2.13 is left out for the
-  // sourcecode_3 already here, as quill-util does. Use `%% "parsers"` once those
-  // libraries drop zio-direct.
-  ("org.scalameta" %% "scalameta" % "4.17.4").cross(CrossVersion.for3Use2_13)
-    .excludeAll(ExclusionRule("com.lihaoyi", "sourcecode_2.13")),
+  "org.scalameta" %% "scalameta" % "4.17.4",
 
   "dev.zio" %% "zio-test"           % zioVersion % Test,
   "dev.zio" %% "zio-test-sbt"       % zioVersion % Test,
@@ -123,7 +117,7 @@ libraryDependencies ++= {
 
 libraryDependencies ++= {
   if (useLocalSubprojects && zioMavenCentralDir.exists()) Seq.empty
-  else Seq("com.jamesward" %% "zio-mavencentral" % "0.18.0")
+  else Seq("com.jamesward" %% "zio-mavencentral" % "0.19.0")
 }
 
 // Used directly for bulkheads. Keep on the version zio-mavencentral is built
@@ -132,7 +126,7 @@ libraryDependencies += "nl.vroste" %% "rezilience" % "0.10.6"
 
 libraryDependencies ++= {
   if (useLocalSubprojects && zioHttpGuardDir.exists()) Seq.empty
-  else Seq("com.jamesward" %% "zio-http-guard" % "0.3.0")
+  else Seq("com.jamesward" %% "zio-http-guard" % "0.4.0")
 }
 
 Compile / packageDoc / publishArtifact := false
