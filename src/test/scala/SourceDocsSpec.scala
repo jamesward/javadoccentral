@@ -394,6 +394,16 @@ object SourceDocsSpec extends ZIOSpecDefault:
         scala.headOption.map(_.signature).contains("@deprecated(\"old\", \"1.0\") class Widget( x: Int = 1)"),
       )
     ,
+    test("pages fit a phone: a viewport, and break hints after the separators of long names"):
+      val page = UI.page("kotlinx.coroutines.launch", UI.breakable("org.jetbrains:kotlinx/core")).encode.toString
+      assertTrue(
+        page.contains("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"/>"),
+        page.contains("<h1>kotlinx.<wbr/>coroutines.<wbr/>launch</h1>"),
+        page.contains("org.<wbr/>jetbrains:<wbr/>kotlinx/<wbr/>core"),
+        UI.breakable("").encode.toString.isEmpty,
+        UI.breakable("<b>.x").encode.toString == "&lt;b&gt;.<wbr/>x",
+      )
+    ,
     test("files that aren't Java, Scala or Kotlin, or don't parse, give nothing"):
       assertTrue(
         SourceDocs.parse("module-info.java", "module foo {}").isEmpty,

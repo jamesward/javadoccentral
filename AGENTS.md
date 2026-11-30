@@ -304,6 +304,20 @@ the startup "Duplicate routes detected" warning. `HEAD /mcp` stays an explicit
 formats drift; keep the endpoint + Streamable HTTP transport as the stable fact
 and note that agent docs are authoritative.
 
+## HTML pages on phones
+
+`UI.page` is phone first: a viewport meta tag (without it phones lay pages out
+980px wide and shrink them), one stylesheet (`UI.pageStyle`) with classes instead
+of inline styles (media queries can't override inline styles), a content column
+with a small gutter, wrapping `pre` blocks, stacked form fields with 16px inputs
+(iOS zooms into smaller ones on focus), and from `48rem` up the desktop layout:
+fields in a row, the footer fixed to the bottom, Copy buttons in the code block's
+corner. `UI.breakable` puts `<wbr>` after `.`, `:` and `/` so long qualified names
+wrap at their separators; tests matching such HTML strip `<wbr/>` first. Check
+layout with Playwright's `devices['iPhone 13']`: `document.documentElement.scrollWidth`
+should equal the 390px viewport (no horizontal scroll). Only our own pages: javadoc
+HTML served from jars is the publisher's.
+
 ## Tech Stack
 
 - Scala 3 (3.10.x) with `-language:strictEquality`, `-deprecation`, `-Werror`

@@ -50,11 +50,11 @@ object SourceDocsPages:
       p(s"$note ${declarations.size} declarations in ${byPackage.size} packages."),
       byPackage.map: (pkg, inPackage) =>
         div(
-          h2(pkg),
+          h2(UI.breakable(pkg)),
           ul(
             inPackage.sortBy(_.fqn).map: summary =>
               li(
-                a(hrefAttr := s"${base(gav)}/${SourceDocs.link(summary.id)}", summary.fqn.stripPrefix(s"$pkg.")),
+                a(hrefAttr := s"${base(gav)}/${SourceDocs.link(summary.id)}", UI.breakable(summary.fqn.stripPrefix(s"$pkg."))),
                 s" (${kindName(summary.kind)})",
               )
           ),
@@ -64,8 +64,8 @@ object SourceDocsPages:
   /** One declaration: its signature, doc comment and public members. */
   def declaration(gav: MavenCentral.GroupArtifactVersion, d: Declaration): Html =
     div(
-      p(a(hrefAttr := base(gav), coordinates(gav)), s" · $note"),
-      h2(s"${kindName(d.kind)} ${d.fqn}"),
+      p(a(hrefAttr := base(gav), UI.breakable(coordinates(gav))), s" · $note"),
+      h2(s"${kindName(d.kind)} ", UI.breakable(d.fqn)),
       pre(code(d.signature)),
       d.doc.fold(Html.fromSeq(Nil))(docHtml),
       p(s"Source: ${d.path}, line ${d.line}"),

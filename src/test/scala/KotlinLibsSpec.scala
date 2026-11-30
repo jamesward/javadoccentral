@@ -329,7 +329,8 @@ object KotlinLibsSpec extends ZIOSpecDefault:
           html.contains("no usable javadoc jar"),
           html.contains(s"${versionPath(lib)}/${lib.expected.link}"),
           decl.status == Status.Ok,
-          declHtml.contains(s"<h2>${lib.expected.kind} ${lib.expected.fqn}</h2>"),
+          // `<wbr/>`: line-break hints in long names (UI.breakable).
+          declHtml.replace("<wbr/>", "").contains(s"<h2>${lib.expected.kind} ${lib.expected.fqn}</h2>"),
           // The doc's text up to its first markup, which the HTML renders as tags.
           lib.expected.doc.forall(d => declHtml.contains(d.takeWhile(c => c != '`' && c != '*'))),
           llms.status == Status.Ok,

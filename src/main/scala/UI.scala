@@ -6,9 +6,9 @@ import zio.http.template.Html.fromDomElement
 object UI:
 
   val pageFooter = footer(
-    styleAttr := "position: fixed; bottom: 0; left: 0; right: 0; background-color: #adada0; padding: 20px; font-size: 1em;",
+    classAttr := "site-footer",
     div(
-      styleAttr := "display: flex; align-items: center; gap: 8px;",
+      classAttr := "site-footer-links",
       svg(
         xmlnsAttr := "http://www.w3.org/2000/svg",
         styleAttr := "height: 1em; width: auto;",
@@ -21,7 +21,6 @@ object UI:
         styleAttr := "color: #000000;",
         "github.com/jamesward/javadoccentral"
       ),
-      span(""),
       svg(
         xmlnsAttr := "http://www.w3.org/2000/svg",
         styleAttr := "height: 1em; width: auto;",
@@ -58,41 +57,122 @@ object UI:
         case (rel, href, None)    => s"""<$href>; rel="$rel""""
       .mkString(", ")
 
+  /**
+   * Phone first: one column with a small gutter, long names and signatures wrap rather
+   * than widen the page, form fields stack, and inputs use 16px text (iOS zooms into
+   * smaller ones on focus). From 48rem up: wider gutters, fields on one line, and the
+   * footer fixed to the bottom (on a phone it would cover a third of the screen).
+   */
+  private val pageStyle: String =
+    """
+      | body {
+      |   font-family: monospace;
+      |   font-size: 16px;
+      |   line-height: 1.5;
+      |   background-color: #edede0;
+      |   margin: 0;
+      | }
+      | .content {
+      |   max-width: 72rem;
+      |   margin: 0 auto;
+      |   padding: 1rem 1rem 2rem;
+      | }
+      | h1 { font-size: 1.6rem; line-height: 1.25; }
+      | h1, h2, h3, li, p, a { overflow-wrap: anywhere; }
+      | ul { padding-left: 1.25rem; }
+      | code {
+      |   background-color: #dcdcd0;
+      |   padding: 1px 5px;
+      |   border-radius: 4px;
+      |   overflow-wrap: anywhere;
+      | }
+      | pre {
+      |   background-color: #dcdcd0;
+      |   padding: 0.75rem 1rem;
+      |   border-radius: 6px;
+      |   white-space: pre-wrap;
+      |   overflow-wrap: anywhere;
+      | }
+      | pre code {
+      |   background-color: transparent;
+      |   padding: 0;
+      |   border-radius: 0;
+      | }
+      | form {
+      |   display: flex;
+      |   flex-direction: column;
+      |   align-items: stretch;
+      |   gap: 0.5rem;
+      |   margin: 0.5rem 0;
+      | }
+      | form label { display: block; }
+      | form label input, form label select { display: block; width: 100%; margin-top: 0.25rem; }
+      | input, select, button { font-size: 16px; padding: 0.35rem 0.5rem; box-sizing: border-box; max-width: 100%; }
+      | input[type=submit] { align-self: flex-start; padding: 0.35rem 1rem; }
+      | .code-block { margin: 0.5em 0; }
+      | .code-block pre { margin: 0; white-space: pre; overflow-x: auto; overflow-wrap: normal; }
+      | .copy-button {
+      |   display: block;
+      |   margin: 0 0 0.25rem auto;
+      |   font-family: monospace;
+      |   font-size: 0.85em;
+      |   background-color: #adada0;
+      |   color: #000;
+      |   border: none;
+      |   border-radius: 4px;
+      |   padding: 4px 10px;
+      |   cursor: pointer;
+      | }
+      | .site-footer {
+      |   background-color: #adada0;
+      |   padding: 1rem;
+      | }
+      | .site-footer-links {
+      |   display: flex;
+      |   flex-wrap: wrap;
+      |   align-items: center;
+      |   gap: 0.5rem;
+      | }
+      | @media (min-width: 48rem) {
+      |   body { padding-bottom: 80px; }
+      |   .content { padding: 2rem 3rem; }
+      |   h1 { font-size: 2rem; }
+      |   form { flex-direction: row; flex-wrap: wrap; align-items: center; }
+      |   form label input, form label select { display: inline-block; width: auto; margin: 0 0 0 0.25rem; }
+      |   input[name=q] { width: 20em; }
+      |   .code-block { position: relative; }
+      |   .code-block pre { padding-right: 70px; }
+      |   .copy-button { position: absolute; top: 8px; right: 8px; margin: 0; }
+      |   .site-footer { position: fixed; bottom: 0; left: 0; right: 0; padding: 20px; }
+      | }
+      |""".stripMargin
+
+  /** `text` with a line-break hint after each `.`, `:` and `/`, so a long qualified name
+   *  (`kotlinx.coroutines.launch`) wraps at its separators on a phone rather than mid-word.
+   *  `<wbr>` adds nothing to copied text. */
+  def breakable(text: String): Html =
+    val parts = "[^.:/]*[.:/]?".r.findAllIn(text).filter(!_.isEmpty).toList
+    Html.fromSeq(parts.flatMap(part => if "./:".contains(part.last) then List[Dom](Dom.text(part), wbr()) else List[Dom](Dom.text(part))))
+
   def page(heading: String, element: Html): Html =
     html(
       head(
         (Seq[Html](
           // Without it browsers guess Latin-1, and a "·" shows as "Â·".
           meta(charsetAttr := "utf-8"),
+          // Without it phones lay the page out 980px wide and shrink it to fit.
+          meta(nameAttr := "viewport", contentAttr := "width=device-width, initial-scale=1"),
           title(heading),
           link(relAttr := "icon", hrefAttr := "/favicon.ico", sizesAttr := "any"),
           link(relAttr := "icon", hrefAttr := "/favicon.png", typeAttr := "image/png"),
           link(relAttr := "apple-touch-icon", hrefAttr := "/favicon.png", typeAttr := "image/png"),
-          style(
-            """
-              | body {
-              |   font-family: monospace;
-              |   font-size: 16px;
-              |   background-color: #edede0;
-              |   padding-bottom: 80px;
-              | }
-              | code {
-              |   background-color: #dcdcd0;
-              |   padding: 1px 5px;
-              |   border-radius: 4px;
-              | }
-              | pre code {
-              |   background-color: transparent;
-              |   padding: 0;
-              |   border-radius: 0;
-              | }
-              |""".stripMargin),
+          style(pageStyle),
         ) ++ discoveryLinkTags)*
       ),
       body(
         div(
-          styles := "margin: auto; padding: 2em 4em; max-width: 80%",
-          h1(heading),
+          classAttr := "content",
+          h1(breakable(heading)),
           element,
         ),
         pageFooter,
@@ -103,7 +183,7 @@ object UI:
     div(
       form(actionAttr := "/", methodAttr := "get",
         label("Search: ",
-          input(nameAttr := "q", styleAttr := "width: 20em"),
+          input(nameAttr := "q"),
         ),
         " ",
         input(valueAttr := "Search", typeAttr := "submit"),
@@ -266,19 +346,18 @@ object UI:
   // drifts: the Streamable HTTP endpoint. Referenced throughout the setup page.
   private val mcpEndpoint = "https://www.javadocs.dev/mcp"
 
+  // On a phone the Copy button sits above the code (it would cover the text); from 48rem
+  // up it floats in the block's corner. Config snippets scroll rather than wrap.
   private def codeBlock(content: String): Html =
     div(
-      styleAttr := "position: relative; margin: 0.5em 0;",
+      classAttr := "code-block",
       button(
         typeAttr := "button",
+        classAttr := "copy-button",
         Dom.attr("onclick", "copyCode(this)"),
-        styleAttr := "position: absolute; top: 8px; right: 8px; font-family: monospace; font-size: 0.85em; background-color: #adada0; color: #000; border: none; border-radius: 4px; padding: 4px 10px; cursor: pointer;",
         "Copy",
       ),
-      pre(
-        styleAttr := "background-color: #dcdcd0; padding: 12px 70px 12px 16px; border-radius: 6px; overflow-x: auto; white-space: pre; margin: 0;",
-        code(content),
-      ),
+      pre(code(content)),
     )
 
   private def agentSection(name: String, where: Html, config: String): Html =
