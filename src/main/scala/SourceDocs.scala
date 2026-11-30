@@ -24,7 +24,8 @@ import scala.jdk.OptionConverters.*
 object SourceDocs:
 
   // 2: Kotlin (versions stored with 0 declarations by version 1 are read again).
-  val parserVersion: Int = 2
+  // 3: comments stripped from signatures.
+  val parserVersion: Int = 3
 
   // JavaParser's Java enums, compared under strictEquality.
   private given keywordEq: CanEqual[Modifier.Keyword, Modifier.Keyword] = CanEqual.derived
@@ -149,10 +150,50 @@ object SourceDocs:
 
   private val whitespace = "\\s+".r
 
-  /** Shared with [[KotlinSource]]. */
+  /** A signature on one line, without comments. Shared with [[KotlinSource]]. */
   def oneLine(text: String): String =
-    val flat = whitespace.replaceAllIn(text.trim, " ")
+    val flat = whitespace.replaceAllIn(stripComments(text).trim, " ")
     if flat.length <= maxSignatureChars then flat else flat.take(maxSignatureChars) + " …"
+
+  /**
+   * `text` without its `//` and `/* */` comments, which signatures sliced from the source
+   * can hold (between annotations, say); once on one line, a `//` would read as hiding the
+   * rest. String literals (`"…"`, `'…'`, `"""…"""`) are kept as they are, so a default of
+   * `"http://x"` survives, and block comments nest, as in Scala and Kotlin.
+   */
+  def stripComments(text: String): String =
+    val out = StringBuilder()
+    def skipLine(i: Int): Int =
+      val end = text.indexOf('\n', i)
+      if end < 0 then text.length else end
+    def skipBlock(i: Int, depth: Int): Int =
+      if i >= text.length then i
+      else if text.startsWith("*/", i) then (if depth == 1 then i + 2 else skipBlock(i + 2, depth - 1))
+      else if text.startsWith("/*", i) then skipBlock(i + 2, depth + 1)
+      else skipBlock(i + 1, depth)
+    def skipString(i: Int, quote: Char): Int =
+      if i >= text.length then i
+      else if text.charAt(i) == '\\' then skipString(i + 2, quote)
+      else if text.charAt(i) == quote then i + 1
+      else skipString(i + 1, quote)
+    @scala.annotation.tailrec
+    def loop(i: Int): Unit =
+      if i < text.length then
+        if text.startsWith("//", i) then
+          out.append(' '); loop(skipLine(i))
+        else if text.startsWith("/*", i) then
+          out.append(' '); loop(skipBlock(i + 2, 1))
+        else if text.startsWith("\"\"\"", i) then
+          val close = text.indexOf("\"\"\"", i + 3)
+          val end   = if close < 0 then text.length else close + 3
+          out.append(text.substring(i, end)); loop(end)
+        else if text.charAt(i) == '"' || text.charAt(i) == '\'' then
+          val end = skipString(i + 1, text.charAt(i)).min(text.length)
+          out.append(text.substring(i, end)); loop(end)
+        else
+          out.append(text.charAt(i)); loop(i + 1)
+    loop(0)
+    out.toString
 
   private def capDoc(doc: String): Option[String] =
     val trimmed = doc.trim

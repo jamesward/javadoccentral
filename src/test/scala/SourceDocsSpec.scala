@@ -359,6 +359,41 @@ object SourceDocsSpec extends ZIOSpecDefault:
         member(clock, "now").flatMap(_.doc).contains("Now."),
       )
     ,
+    test("signatures: comments are stripped, string literals kept"):
+      val kotlin = SourceDocs.parse("Init.kt",
+        """package splitties.init
+          |
+          |/** Starts it. */
+          |@Keep // Needed because there's no default R8/proguard rules for App Startup Initializers.
+          |@Suppress("unused") // False positive.
+          |class AppCtxInitializer(val url: String = "http://example.com/*x*/") : Initializer<AppCtxInitializer> {
+          |    /* block */ fun create(context: Context /* the context */): AppCtxInitializer = this
+          |}
+          |""".stripMargin)
+      val java = SourceDocs.parse("Widget.java",
+        """package com.example;
+          |
+          |@Deprecated // old
+          |public class Widget {
+          |  public void go(/* nothing */) {}
+          |}
+          |""".stripMargin)
+      val scala = SourceDocs.parse("Widget.scala",
+        """package com.example
+          |
+          |@deprecated("old", "1.0") // really old
+          |class Widget(/* outer /* nested */ still */ x: Int = 1)
+          |""".stripMargin)
+      assertTrue(
+        SourceDocs.oneLine("@Keep // a\n@Suppress(\"a//b\") /* c /* nested */ d */ class X('/')") == "@Keep @Suppress(\"a//b\") class X('/')",
+        kotlin.headOption.map(_.signature).contains(
+          "@Keep @Suppress(\"unused\") class AppCtxInitializer(val url: String = \"http://example.com/*x*/\") : Initializer<AppCtxInitializer>"),
+        kotlin.headOption.flatMap(_.members.headOption).map(_.signature).contains("fun create(context: Context ): AppCtxInitializer"),
+        java.headOption.map(_.signature).contains("@Deprecated public class Widget"),
+        java.headOption.flatMap(_.members.headOption).map(_.signature).contains("public void go()"),
+        scala.headOption.map(_.signature).contains("@deprecated(\"old\", \"1.0\") class Widget( x: Int = 1)"),
+      )
+    ,
     test("files that aren't Java, Scala or Kotlin, or don't parse, give nothing"):
       assertTrue(
         SourceDocs.parse("module-info.java", "module foo {}").isEmpty,

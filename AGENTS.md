@@ -676,6 +676,12 @@ okio, splitties), its Java, Scala and Kotlin API is read from the sources jar in
   signature, doc comment rendered as markdown, and public members. Bump
   `SourceDocs.parserVersion` when the output changes: stored rows from an older
   parser are parsed again (2 added Kotlin).
+- Signatures go through `SourceDocs.oneLine`, which strips `//` and `/* */` comments
+  (nested, string literals kept) before joining lines: sliced from the source, a
+  signature can hold comments between annotations, and on one line a `//` reads as
+  hiding the rest (splitties' `AppCtxInitializer`, parser version 3). Scala's
+  `StringBuilder` has no `append(text, start, end)`: such a call compiles by
+  auto-tupling and appends `(text,start,end)`; use `substring`.
 - `KotlinSource`: `kotlin-compiler-embeddable`'s PSI parser (as ktfmt / ktlint use
   it), parse-only. The environment is built once and kept (~0.5 s, ~10 MB heap,
   ~3,500 classes; Nov 2026 spike: 148 MB RSS for a whole JVM parsing coroutines'
