@@ -66,7 +66,7 @@ scalaVersion := "3.10.1"
 
 // SkillsJars
 skillsJarsOutputDir := Some(file(".kiro/skills"))
-libraryDependencies += "com.jamesward" % "skills" % "0.0.27" % Skills
+libraryDependencies += "com.jamesward" % "skills" % "0.0.29" % Skills
 
 libraryDependencies ++= Seq(
   "dev.zio" %% "zio"                   % zioVersion,
@@ -114,7 +114,7 @@ libraryDependencies ++= Seq(
 
 libraryDependencies ++= {
   if (useLocalSubprojects && zioHttpMcpDir.exists()) Seq.empty
-  else Seq("com.jamesward" %% "zio-http-mcp" % "0.16.0")
+  else Seq("com.jamesward" %% "zio-http-mcp" % "0.16.1")
 }
 
 libraryDependencies ++= {
