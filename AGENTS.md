@@ -757,7 +757,8 @@ Balances latency, freshness, and load on repo1 (Nov 2026 design):
   so a stuck transfer can't hold a fetch slot forever (#268's follow-up).
 - **Postgres cache** (`MavenCache`, `V2__maven_cache.sql`): versions (1 h, or
   10 min when GCS served it; served stale and revalidated in the background with
-  a 304), group listings (24 h), repo1's "not found" (1 h; 1 day for malformed
+  a 304, but a row older than 6 h, `metadataMaxStale`, is refreshed before
+  answering: a rarely read row served stale gave the old latest after a release, #277), group listings (24 h), repo1's "not found" (1 h; 1 day for malformed
   coordinates), missing javadoc/sources jars (7 days for a published version).
   A version or artifact missing from a cached row refreshes it at once (at most
   every 5 / 10 min). Stale rows are served when Maven Central is down. Rows not
