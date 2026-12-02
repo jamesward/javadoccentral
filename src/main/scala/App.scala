@@ -175,7 +175,8 @@ object App extends ZIOAppDefault:
     val background =
       logCacheStats.repeat(Schedule.spaced(statsInterval)).forkDaemon *>
         MavenCache.prune.repeat(Schedule.spaced(1.day)).forkDaemon *>
-        SourceDocsStore.prune.repeat(Schedule.spaced(1.day)).forkDaemon
+        SourceDocsStore.prune.repeat(Schedule.spaced(1.day)).forkDaemon *>
+        SymbolSource.prune.repeat(Schedule.spaced(1.day)).forkDaemon
     (background *> Server.serve(Web.appWithMiddleware)).provide(
       server,
       clientLayer,

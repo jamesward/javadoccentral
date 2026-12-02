@@ -219,7 +219,7 @@ object SourceDocs:
 
   // ---- Java (JavaParser) ----
 
-  private def javaParser: JavaParser =
+  def javaParser: JavaParser =
     // A parser per call: JavaParser instances aren't thread-safe. No symbol solver is
     // configured, so nothing outside the file is looked up.
     JavaParser(ParserConfiguration().setLanguageLevel(ParserConfiguration.LanguageLevel.BLEEDING_EDGE))
@@ -329,14 +329,16 @@ object SourceDocs:
   private val scalaDialects = List(scala.meta.dialects.Scala3, scala.meta.dialects.Scala213Source3, scala.meta.dialects.Scala212)
 
   def parseScala(path: String, text: String): List[Declaration] =
+    parseScalaSource(path, text).toList.flatMap: source =>
+      val docs = ScalaDocComments(source)
+      source.stats.flatMap(scalaStat(path, "", docs, _))
+
+  /** The file's syntax tree, in the first dialect that parses it. Shared with [[SourceLocations]]. */
+  def parseScalaSource(path: String, text: String): Option[scala.meta.Source] =
     val input = scala.meta.Input.VirtualFile(path, text)
     scalaDialects.iterator
       .map(dialect => scala.meta.parsers.Parse.parseSource(input, dialect))
       .collectFirst { case scala.meta.parsers.Parsed.Success(source) => source }
-      .toList
-      .flatMap: source =>
-        val docs = ScalaDocComments(source)
-        source.stats.flatMap(scalaStat(path, "", docs, _))
 
   /** Doc comments by the start offset of the definition they precede. */
   private final class ScalaDocComments(source: scala.meta.Source):

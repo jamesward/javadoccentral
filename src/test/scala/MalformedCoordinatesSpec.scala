@@ -32,6 +32,8 @@ object MalformedCoordinatesSpec extends ZIOSpecDefault:
     "api javadoc-index"   -> api("javadoc-index", "groupId" -> "com.foo", "artifactId" -> bad, "version" -> "1.0"),
     "api list-javadoc-symbols" -> api("list-javadoc-symbols", "groupId" -> "com.foo", "artifactId" -> bad, "version" -> "1.0"),
     "api list-source-files" -> api("list-source-files", "groupId" -> "com.foo", "artifactId" -> bad, "version" -> "1.0"),
+    "api symbol-source"   -> api("symbol-source", "groupId" -> "com.foo", "artifactId" -> bad, "version" -> "1.0", "symbol" -> "a.B"),
+    "api symbol-source latest" -> api("symbol-source", "groupId" -> "com.foo", "artifactId" -> bad, "symbol" -> "a.B"),
     "browse artifact"     -> browse("com.foo", bad),
     "browse latest"       -> browse("com.foo", bad, "latest"),
     "browse version"      -> browse("com.foo", bad, "1.0"),

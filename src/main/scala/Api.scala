@@ -89,6 +89,17 @@ object Api:
       .outError[ApiError](Status.NotFound)
       .??(Doc.p(MCP.Descriptions.getSourceFile))
 
+  val symbolSourceEndpoint =
+    Endpoint(Method.GET / "api" / "symbol-source")
+      .query[GroupId]("groupId")
+      .query[ArtifactId]("artifactId")
+      .query[Option[Version]]("version")
+      .query[String]("symbol")
+      .query[Option[Boolean]]("full")
+      .out[String]
+      .outError[ApiError](Status.NotFound)
+      .??(Doc.p(MCP.Descriptions.getSymbolSource))
+
   val searchArtifactsEndpoint =
     Endpoint(Method.GET / "api" / "search-artifacts")
       .query[String]("query")
@@ -105,7 +116,7 @@ object Api:
 
   val endpoints = List(
     latestEndpoint, indexEndpoint, listJavadocSymbolsEndpoint, javadocSymbolEndpoint,
-    listSourceFilesEndpoint, sourceFileEndpoint, searchArtifactsEndpoint, symbolToArtifactEndpoint,
+    listSourceFilesEndpoint, sourceFileEndpoint, symbolSourceEndpoint, searchArtifactsEndpoint, symbolToArtifactEndpoint,
   )
 
   // ---- Implementations (call the same Extractor/SymbolSearch logic as MCP) ----
@@ -143,6 +154,11 @@ object Api:
       val (g, a, v, link, startLine, endLine, grep) = input
       MCP.sourceFile(MCP.SourceFileQuery(g, a, v, link, startLine, endLine, grep)).mapError(ApiError(_))
 
+  private val symbolSourceRoute =
+    symbolSourceEndpoint.implement: (input: (GroupId, ArtifactId, Option[Version], String, Option[Boolean])) =>
+      val (g, a, v, symbol, full) = input
+      MCP.symbolSource(MCP.SymbolSourceQuery(g, a, v, symbol, full)).mapError(ApiError(_))
+
   private val searchArtifactsRoute =
     searchArtifactsEndpoint.implement: (query: String) =>
       SymbolSearch.searchGroupArtifacts(query).mapError(apiError(ErrorMessages.artifactSearch))
@@ -157,7 +173,7 @@ object Api:
     title = "javadocs.dev API",
     version = "0.0.2",
     latestEndpoint, indexEndpoint, listJavadocSymbolsEndpoint, javadocSymbolEndpoint,
-    listSourceFilesEndpoint, sourceFileEndpoint, searchArtifactsEndpoint, symbolToArtifactEndpoint,
+    listSourceFilesEndpoint, sourceFileEndpoint, symbolSourceEndpoint, searchArtifactsEndpoint, symbolToArtifactEndpoint,
   )
 
   private val docRoutes: Routes[Any, Response] =
@@ -168,5 +184,5 @@ object Api:
   val routes =
     Routes(
       latestRoute, indexRoute, listJavadocSymbolsRoute, javadocSymbolRoute,
-      listSourceFilesRoute, sourceFileRoute, searchArtifactsRoute, symbolToArtifactRoute,
+      listSourceFilesRoute, sourceFileRoute, symbolSourceRoute, searchArtifactsRoute, symbolToArtifactRoute,
     ) ++ docRoutes

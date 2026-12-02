@@ -109,7 +109,7 @@ object McpSpec extends ZIOSpecDefault:
           // all tools present
           assertTrue(
             toolNames == Set("get_latest_version", "get_javadoc_index", "list_javadoc_symbols", "get_javadoc_symbol",
-              "list_source_files", "get_source_file", "search_artifacts", "symbol_to_artifact"),
+              "list_source_files", "get_source_file", "get_symbol_source", "search_artifacts", "symbol_to_artifact"),
           ) &&
           // outputSchema, if present, must have type "object"
           assertTrue(toolList.forall: tool =>
@@ -256,6 +256,31 @@ object McpSpec extends ZIOSpecDefault:
             range.linesIterator.drop(1).toList == whole.linesIterator.take(3).toList.zipWithIndex.map((l, i) => s"${i + 1}: $l"),
             resultText(badRange).contains("startLine=100000"),
           ) && assertIsError(badRange)
+      @@ MavenCentralRetry.aspect
+      ,
+
+      // --- get_symbol_source ---
+      test("get_symbol_source reads a definition by name; version and full are optional inputs"):
+        val args = java.util.Map.of[String, Object]("groupId", javaGroupId, "artifactId", javaArtifactId, "version", javaVersion,
+          "symbol", "org.webjars.WebJarVersionLocator.version")
+        for
+          port  <- Server.install(Web.appWithMiddleware)
+          tools <- withClient(port)(_.listTools().tools())
+          (found, missing) <- withClient(port): client =>
+            (
+              callTool(client, "get_symbol_source", args),
+              callTool(client, "get_symbol_source", java.util.Map.of[String, Object]("groupId", javaGroupId, "artifactId", javaArtifactId,
+                "symbol", "org.webjars.WebJarVersionLocator.versoin")),
+            )
+        yield
+          import scala.jdk.CollectionConverters.*
+          val schema = tools.asScala.find(_.name() == "get_symbol_source").get.inputSchema()
+          val required = Option(schema.get("required")).map(_.asInstanceOf[java.util.List[String]].asScala.toSet).getOrElse(Set.empty)
+          assertNotError(found) && assertIsError(missing) && assertTrue(
+            required == Set("groupId", "artifactId", "symbol"),
+            resultText(found).contains("public String version(final String webJarName) {"),
+            resultText(missing).contains("org.webjars.WebJarVersionLocator.version"),
+          )
       @@ MavenCentralRetry.aspect
       ,
 

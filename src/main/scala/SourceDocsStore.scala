@@ -25,6 +25,9 @@ import javax.sql.DataSource
 case class SourceDocsStore(
   dataSource: DataSource,
   inFlight: ConcurrentMap[GroupArtifactVersion, Promise[Extractor.JarError, Option[List[Summary]]]],
+  /** Versions whose definitions [[SymbolSource]] is locating, and so storing. */
+  locating: ConcurrentMap[GroupArtifactVersion, Promise[Extractor.JarError | SymbolSource.Unavailable, Option[Int]]],
+  /** One parse at a time, of docs or of locations. */
   parsing: Semaphore,
 )
 
@@ -38,8 +41,9 @@ object SourceDocsStore:
       for
         dataSource <- ZIO.service[DataSource]
         inFlight   <- ConcurrentMap.empty[GroupArtifactVersion, Promise[Extractor.JarError, Option[List[Summary]]]]
+        locating   <- ConcurrentMap.empty[GroupArtifactVersion, Promise[Extractor.JarError | SymbolSource.Unavailable, Option[Int]]]
         parsing    <- Semaphore.make(1)
-      yield SourceDocsStore(dataSource, inFlight, parsing)
+      yield SourceDocsStore(dataSource, inFlight, locating, parsing)
 
   type Env = SourceDocsStore & Extractor.SourcesCache & Client & MavenCentralRepo
 
@@ -86,7 +90,7 @@ object SourceDocsStore:
             yield Some(declarations.map(summary))
 
   /** The Java, Scala and Kotlin files of the version's sources jar; `None` if it has none. */
-  private def sources(gav: GroupArtifactVersion): ZIO[Env, Extractor.JarError, Option[List[(String, String)]]] =
+  def sources(gav: GroupArtifactVersion): ZIO[Env, Extractor.JarError, Option[List[(String, String)]]] =
     ZIO.serviceWithZIO[Extractor.SourcesCache](_.get(gav)).foldZIO(
       {
         case _: MavenCentral.NotFoundError => ZIO.none
@@ -105,7 +109,7 @@ object SourceDocsStore:
 
   /** Postgres text can't hold NUL, which malformed coordinates can carry: those skip
    *  the database (as in `MavenCache`), and are never parsed anyway (no such jar). */
-  private def storable(gav: GroupArtifactVersion): Boolean =
+  def storable(gav: GroupArtifactVersion): Boolean =
     !gav.toString.contains('\u0000')
 
   private def withDb[A](gav: GroupArtifactVersion, what: String, fallback: => A)(f: DataSource ?=> Task[A]): ZIO[SourceDocsStore, Nothing, A] =

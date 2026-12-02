@@ -537,7 +537,7 @@ object AppSpec extends ZIOSpecDefault:
           llmsBody.contains("https://www.javadocs.dev/api/doc"),
         )
 
-    , test("REST API mirrors all eight MCP operations with GET query parameters"):
+    , test("REST API mirrors all nine MCP operations with GET query parameters"):
       val ff = Header.Custom("X-Forwarded-For", "192.168.1.100")
       val gid = "org.webjars"
       val aid = "webjars-locator-core"
@@ -591,6 +591,12 @@ object AppSpec extends ZIOSpecDefault:
         )).addHeader(ff))
         sourceBody           <- sourceResp.body.asString
 
+        symbolSourceResp     <- Web.appWithMiddleware.runZIO(Request.get(apiUrl(
+          "symbol-source", "groupId" -> gid, "artifactId" -> aid,
+          "version" -> ver, "symbol" -> "org.webjars.WebJarAssetLocator",
+        )).addHeader(ff))
+        symbolSourceBody     <- symbolSourceResp.body.asString
+
         searchResp           <- Web.appWithMiddleware.runZIO(Request.get(apiUrl(
           "search-artifacts", "query" -> "api-fixture",
         )).addHeader(ff))
@@ -618,6 +624,8 @@ object AppSpec extends ZIOSpecDefault:
           sourcePaths.nonEmpty,
           sourceResp.status.isSuccess,
           sourceBody.contains("class") || sourceBody.contains("package"),
+          symbolSourceResp.status.isSuccess,
+          symbolSourceBody.contains("public class WebJarAssetLocator"),
           searchResp.status.isSuccess,
           searchBody.contains("api-fixture"),
           symbolToArtifactResp.status.isSuccess,
@@ -648,6 +656,7 @@ object AppSpec extends ZIOSpecDefault:
           openApiBody.contains("/api/javadoc-symbol"),
           openApiBody.contains("/api/list-source-files"),
           openApiBody.contains("/api/source-file"),
+          openApiBody.contains("/api/symbol-source"),
           openApiBody.contains("/api/search-artifacts"),
           openApiBody.contains("/api/symbol-to-artifact"),
           openApiBody.contains(MCP.Descriptions.getLatest.take(40)),

@@ -23,6 +23,7 @@ object MachineStatesSpec extends ZIOSpecDefault:
         typeChecks("""Web.ArtifactPage.machine.run(Web.ArtifactPage.Lookup(???, ???))"""),
         typeChecks("""Web.VersionPage.machine.run(Web.VersionPage.Open(???))"""),
         typeChecks("""ApiDocs.machine.run(ApiDocs.Request(???))"""),
+        typeChecks("""SymbolSource.Lookup.machine.run(SymbolSource.Lookup.Request(???, "zio.cache.Cache"))"""),
       )
     ,
     test("output states can only be built by their machine"):
@@ -40,6 +41,10 @@ object MachineStatesSpec extends ZIOSpecDefault:
         !typeChecks("""ApiDocs.FromSources(???, ???)"""),
         !typeChecks("""ApiDocs.Undocumented(???, ???)"""),
         !typeChecks("""Web.ArtifactPage.Unavailable(???, ???)"""),
+        !typeChecks("""SymbolSource.Lookup.Found(???, ???, ???)"""),
+        !typeChecks("""SymbolSource.Lookup.NotFound(???, ???, ???)"""),
+        !typeChecks("""SymbolSource.Lookup.NoSources(???, ???)"""),
+        !typeChecks("""SymbolSource.Lookup.Read(???, ???, ???)"""),
       )
     ,
     test("intermediate states, transitions and inner machines are private"):
@@ -62,5 +67,8 @@ object MachineStatesSpec extends ZIOSpecDefault:
         !typeChecks("""val s: ApiDocs.Unusable = ???"""),
         !typeChecks("""ApiDocs.sources(???)"""),
         !typeChecks("""Web.VersionPage.open(???)"""),
+        !typeChecks("""val s: SymbolSource.Lookup.Indexed = ???"""),
+        !typeChecks("""val s: SymbolSource.Lookup.Matched = ???"""),
+        !typeChecks("""SymbolSource.Lookup.find(???)"""),
       )
   )

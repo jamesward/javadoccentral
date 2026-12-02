@@ -151,7 +151,7 @@ derived from the return type's `zio-schema` `Schema` by `zio-http-mcp`'s
   `description` from any `zio-schema` `@description` annotation on records/fields.
 - Returning a bare `String` (or `ToolContent`) is the deliberate opt-out for
   unstructured/prose output (`get_javadoc_index`, `get_javadoc_symbol`,
-  `get_source_file`): no `outputSchema`, plain text content.
+  `get_source_file`, `get_symbol_source`): no `outputSchema`, plain text content.
 
 This logic lives in `zio-http-mcp` (`McpOutput`, `JsonSchemaGen`), so shipping it
 to production requires **publishing a new `zio-http-mcp` and bumping the version
@@ -266,7 +266,7 @@ zio-http-mcp, not here.
 ## REST API and OpenAPI
 
 `Api.scala` exposes read-only `GET` + query-parameter endpoints under `/api`
-that mirror the eight MCP tools. Define these with zio-http `Endpoint`, not
+that mirror the nine MCP tools. Define these with zio-http `Endpoint`, not
 hand-written `Route` JSON responses: the Endpoint input/output codecs reuse the
 same zio-schema `Schema`s as MCP, and `OpenAPIGen.fromEndpoints` generates
 `/openapi.json`; SwaggerUI is served at `/api/doc`.
@@ -490,7 +490,8 @@ so keep it free of this app's types. In short:
   machine: one parallel filter, then a straight `latest → index` in a daemon.
 - Draw the topology in the machine's scaladoc.
 - Machines: `SymbolSearch.Indexing`, `.Resolution`, `.NameSearch`,
-  `Extractor.Detection`, `Web.ArtifactPage`, `Web.VersionPage`, `ApiDocs`. Single-step
+  `Extractor.Detection`, `Web.ArtifactPage`, `Web.VersionPage`, `ApiDocs`,
+  `SymbolSource.Lookup`. Single-step
   handlers (one fetch plus error mapping) stay plain ZIO.
 - Test a machine through its public `machine`/`run` only. Produce hard-to-reach
   outcomes with real conditions (`IndexingSpec`: a held guard entry for `Busy`, a
@@ -680,6 +681,33 @@ so keep it free of this app's types. In short:
   is unavailable, and the sitemaps query by group (`allGroupIds`,
   `groupArtifactsIn`), never the whole `artifact` table per request.
 
+
+### Definitions by name (`get_symbol_source`, #282)
+
+Agents knew a symbol (`zio.http.SSLConfig.fromResource`), not its file, so they
+unzipped jars from the local Coursier cache instead of using `get_source_file`.
+`get_symbol_source` (and `/api/symbol-source`) takes coordinates (`version`
+defaults to the latest release) and an fqn, and returns each matching definition's
+path, line range and numbered lines, from its doc comment to its end.
+
+- `SourceLocations` locates every definition of a file, private ones and members
+  too (not locals), with the same parse-only parsers as `SourceDocs` (Java,
+  scalameta, `KotlinSource.locate`). Bump `SourceLocations.version` when output changes.
+- Computed on demand, stored in Postgres (`V4__symbol_source.sql`: `symbol_sources`
+  per version, `symbol_source` per definition), pruned after 30 days unread. Store
+  on-demand computed data in Postgres, not in memory caches. Locating shares
+  `SourceDocsStore`'s one-parse-at-a-time semaphore and daemon pattern (`JarBusy`
+  after `missWait`). Postgres down fails with `SymbolSource.Unavailable` ("retry"):
+  no whole-jar parse per request.
+- Matching: exact fqn, then any case, then `%.<symbol>` (no package);
+  `Outer$Inner`, `Type#member(args)` are normalized. No match: the error lists the
+  closest fqns (`pg_trgm` `similarity`, whole name or last segment).
+- `SymbolSource.Lookup` is the `StateMachine`. Answers stay under
+  `SymbolSource.maxChars` (20,000) unless `full`: when definitions don't all fit,
+  each gets an equal share, and a bigger one is an outline (members collapsed to
+  their signature line with `[… lines a-b]`).
+- TASTy positions were the alternative for Scala 3 (exact, but needs the main jar
+  and tasty-query, and covers Scala 3 only); not used.
 
 ### Docs read from sources jars
 

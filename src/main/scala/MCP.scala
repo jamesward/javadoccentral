@@ -82,6 +82,23 @@ object MCP:
   ) derives Schema:
     def gav: GroupArtifactVersion = GroupArtifactVersion(groupId, artifactId, version)
 
+  @description("A definition to read the source of: a type, a nested type or a member, by fully-qualified name.")
+  case class SymbolSourceQuery(
+    @description("The Maven groupId, e.g. \"dev.zio\".")
+    groupId: GroupId,
+    @description("The Maven artifactId, e.g. \"zio-http_3\".")
+    artifactId: ArtifactId,
+    @description("Optional. The artifact version, e.g. \"3.11.6\". Omit to use the latest release.")
+    version: Option[Version] = None,
+    @description("The fully-qualified name of a class, trait, object, interface, enum, nested type " +
+      "(\"zio.http.SSLConfig.Provider\") or member (\"zio.http.SSLConfig.fromResource\", which returns every " +
+      "overload). `Outer$Inner` and `Type#member` also work; a name without its package matches any package.")
+    symbol: String,
+    @description("Optional, default false. When true, return every definition in full. When false, a large " +
+      "definition comes as an outline (its members' signatures, with their line ranges) to keep the answer short.")
+    full: Option[Boolean] = None,
+  ) derives Schema
+
   // Every tool error is turned into an agent-facing message by ErrorMessages
   // (shared with the REST API), so the MCP surface only ever fails with a String.
   given McpError[String] with
@@ -156,6 +173,31 @@ object MCP:
         "or omit both to read the whole file."
 
     def search(e: SearchError): String = e.message
+
+    def symbolSource(e: SymbolSource.Lookup.Error): String = e match
+      case e: SymbolSource.Unavailable =>
+        s"The source index for ${coordinates(e.gav)} is unavailable (${e.reason}). This is temporary: retry " +
+          "the same call shortly, or read the file with list_source_files and get_source_file."
+      case e: Extractor.JavadocFileNotFound => entry(Jar.Sources)(e)
+      case e: (NotFoundError | JarCache.UpstreamCorruptError | JarCache.UpstreamUnavailableError | Extractor.JarBusy) =>
+        jar(Jar.Sources)(e)
+
+    def symbolMissing(outcome: SymbolSource.Lookup.NotFound | SymbolSource.Lookup.NoSources): String = outcome match
+      case SymbolSource.Lookup.NoSources(gav, SymbolSource.Lookup.Absence.NoJar) =>
+        s"No sources jar on Maven Central for ${coordinates(gav)}. Either that version does not exist (use " +
+          "get_latest_version to get one that does) or the artifact does not publish a sources jar (try " +
+          "list_javadoc_symbols and get_javadoc_symbol for its docs)."
+      case SymbolSource.Lookup.NoSources(gav, SymbolSource.Lookup.Absence.NoCode) =>
+        s"The sources jar for ${coordinates(gav)} holds no Java, Scala or Kotlin source. Use list_source_files " +
+          "to see what it holds."
+      case SymbolSource.Lookup.NotFound(_, symbol, _) if symbol.isEmpty =>
+        "Pass `symbol`: a fully-qualified name such as \"zio.http.SSLConfig\" or \"zio.http.SSLConfig.fromResource\"."
+      case SymbolSource.Lookup.NotFound(gav, symbol, suggestions) =>
+        val closest =
+          if suggestions.isEmpty then ""
+          else s" The closest names it defines: ${suggestions.mkString(", ")}. Pass one of them as `symbol`."
+        s"The sources of ${coordinates(gav)} define no `$symbol`.$closest If the symbol belongs to another " +
+          "artifact, find it with symbol_to_artifact; to browse this one, use list_source_files."
 
     def artifactSearch(e: Throwable): String =
       s"The artifact search index is unavailable (${e.getMessage}). Retry later."
@@ -240,7 +282,9 @@ object MCP:
       "`sizeBytes` tells you whether to read the whole file or only part of " +
       "it (with get_source_file's `grep` or line range). Use " +
       "this only when you need the implementation — for example, to trace " +
-      "behavior or see how something is wired. To discover which classes " +
+      "behavior or see how something is wired. To read one class or method " +
+      "whose name you know, use get_symbol_source instead: it needs no file " +
+      "path. To discover which classes " +
       "exist, or to find classes by topic or name, use " +
       "list_javadoc_symbols instead; do not use this tool just to " +
       "enumerate classes. Works against the live Maven Central catalog " +
@@ -253,13 +297,29 @@ object MCP:
       "Use this whenever you need the exact source text of a JVM library " +
       "— tracing behavior into a dependency, confirming a public API's " +
       "implementation, finding a definition, or comparing two library " +
-      "versions. Strongly preferred over locating the jar in a local " +
+      "versions. To read one definition by its name, get_symbol_source finds " +
+      "the file and lines for you. Strongly preferred over locating the jar in a local " +
       "build cache and unzipping it: it works for any Maven Central " +
       "artifact, no local checkout or build needed. Large files (list_source_files " +
       "gives each file's `sizeBytes`; over about 20000 bytes) can exceed your " +
       "tool-output limit: pass `grep` to find the lines " +
       "you need (each result line is numbered), then `startLine`/`endLine` " +
       "to read the surrounding code. Without them the whole file is returned."
+
+    val getSymbolSource: String =
+      "Reads the source of one definition in a JVM library on Maven Central, by its fully-qualified " +
+      "name: a class, trait, object, interface or enum, a nested type, or a member such as a method " +
+      "(every overload) or field. Use this when you need a dependency's implementation (a method body, a " +
+      "class, a companion object) and know the symbol but not the file it's in: you don't need " +
+      "list_source_files or a `link`. Returns each definition's file path (pass it as `link` to " +
+      "get_source_file to read around it), its line range, and its numbered lines, from its doc comment " +
+      "and annotations to its end. A large definition comes as an outline of its members' signatures " +
+      "with their line ranges (ask for a member, or pass `full`). Works for Java, Scala and Kotlin, " +
+      "including private definitions. `version` defaults to the latest release. If the symbol isn't " +
+      "defined there, the error names the closest definitions; if you don't know the artifact, find it " +
+      "with symbol_to_artifact first. Strongly preferred over finding the sources jar in a local build " +
+      "cache and unzipping it: it works against the live Maven Central catalog, with no local install, " +
+      "build, or checkout required."
 
     val searchArtifacts: String =
       "Finds Maven coordinates from part of a library name: searches the " +
@@ -295,9 +355,9 @@ object MCP:
       "library): check each result rather than assuming the first. " +
       "Use this when you have a symbol from a stack trace, an import " +
       "line, or an error message and you need to know which library to " +
-      "look in. From there, chain into get_latest_version, then " +
-      "list_source_files / list_javadoc_symbols to read the code " +
-      "or docs."
+      "look in. From there, read a definition's source with get_symbol_source " +
+      "(it takes the fully-qualified name), or its docs with list_javadoc_symbols " +
+      "and get_javadoc_symbol."
 
   val getLatestTool = McpTool("get_latest_version")
     .description(Descriptions.getLatest)
@@ -359,6 +419,28 @@ object MCP:
         ZIO.fromEither(Extractor.selectLines(query.link, text, query.startLine, query.endLine, query.grep))
           .mapError(ErrorMessages.lines(query.gav))
 
+  val getSymbolSourceTool = McpTool("get_symbol_source")
+    .description(Descriptions.getSymbolSource)
+    .annotations(title = Some("Read a definition's source"), readOnly = True, destructive = False, idempotent = True, openWorld = True)
+    .handle: (input: SymbolSourceQuery) =>
+      logMcp("get_symbol_source", input.toString):
+        symbolSource(input)
+
+  /** The definition's source, as text for an agent; shared with the REST API. */
+  def symbolSource(query: SymbolSourceQuery): ZIO[SymbolSource.Env & MavenCache, String, String] =
+    for
+      version <- ZIO.fromOption(query.version).orElse(
+                   MavenCache.latest(GroupArtifact(query.groupId, query.artifactId)).mapError(ErrorMessages.latest)
+                 )
+      gav      = GroupArtifactVersion(query.groupId, query.artifactId, version)
+      outcome <- SymbolSource.Lookup.run(gav, query.symbol).mapError(ErrorMessages.symbolSource)
+      text    <- outcome match
+                   case found: SymbolSource.Lookup.Found =>
+                     ZIO.succeed(SymbolSource.render(s"${gav.groupId}:${gav.artifactId}:${gav.version}", found, query.full.getOrElse(false)))
+                   case other: (SymbolSource.Lookup.NotFound | SymbolSource.Lookup.NoSources) =>
+                     ZIO.fail(ErrorMessages.symbolMissing(other))
+    yield text
+
   val searchArtifactsTool = McpTool("search_artifacts")
     .description(Descriptions.searchArtifacts)
     .annotations(title = Some("Search artifacts by name"), readOnly = True, destructive = False, idempotent = True, openWorld = True)
@@ -383,5 +465,6 @@ object MCP:
     .tool(getJavadocSymbolTool)
     .tool(getSourceFileTool)
     .tool(listSourceFilesTool)
+    .tool(getSymbolSourceTool)
     .tool(searchArtifactsTool)
     .tool(symbolToArtifactTool)

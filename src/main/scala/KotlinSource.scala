@@ -41,6 +41,32 @@ object KotlinSource:
     val pkg   = file.getPackageFqName.asString
     file.getDeclarations.asScala.toList.flatMap(topLevel(path, pkg, lines, _))
 
+  /** Every definition's location, for [[SourceLocations]]: private ones and members too. */
+  def locate(path: String, text: String): List[SourceLocations.Location] =
+    val file  = factory.synchronized(factory.createFile(path.replace('/', '_'), text))
+    val lines = LineIndex(text)
+    file.getDeclarations.asScala.toList.flatMap(location(file.getPackageFqName.asString, lines, _))
+
+  private def location(owner: String, lines: LineIndex, declaration: KtDeclaration): List[SourceLocations.Location] =
+    val range = declaration.getTextRange
+    def here(n: String) =
+      val nameOffset = declaration match
+        case named: KtNamedDeclaration => Option(named.getNameIdentifier).fold(start(declaration))(_.getTextRange.getStartOffset)
+        case other                     => start(other)
+      SourceLocations.Location(
+        if owner.isEmpty then n else s"$owner.$n",
+        lines.lineOf(range.getStartOffset),
+        lines.lineOf(nameOffset),
+        lines.lineOf((range.getEndOffset - 1).max(range.getStartOffset)),
+      )
+    declaration match
+      case c: KtClassOrObject =>
+        name(c).toList.flatMap: n =>
+          val loc = here(n)
+          loc :: c.getDeclarations.asScala.toList.flatMap(location(loc.fqn, lines, _))
+      case _: (KtNamedFunction | KtProperty | KtTypeAlias) => name(declaration).toList.map(here)
+      case _ => Nil
+
   /** Line numbers (1-based) for offsets into a file's text. */
   private final class LineIndex(text: String):
     private val starts: Array[Int] = (0 +: text.indices.filter(text.charAt(_) == '\n').map(_ + 1)).toArray
