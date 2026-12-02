@@ -120,6 +120,19 @@ object MavenCacheSpec extends ZIOSpecDefault:
                          }.repeatUntil(_ == 1L).timeout(5.seconds)
       yield assertTrue(stale.map(_.toString) == Seq("1.0"), took < 1.second, refreshed.contains(1L))
     },
+    test("a row older than metadataMaxStale is refreshed before answering (#277)") {
+      for
+        fakes  <- ZIO.service[Fakes]
+        _      <- clearDb
+        _      <- fakes.set("repo1")(((_, _) => Response.text(metadata("1.0"))))
+        _      <- MavenCache.versions(ga)
+        _      <- fakes.set("repo1")(((_, _) => Response.text(metadata("1.0", "2.0"))))
+        _      <- age(MavenCache.metadataMaxStale + 1.minute)
+        latest <- MavenCache.latest(ga, includePreReleases = true)
+        stable <- MavenCache.latest(ga)
+      yield
+        assertTrue(latest == MavenCentral.Version("2.0"), stable == MavenCentral.Version("2.0"))
+    },
     test("a version the cached row doesn't list refreshes it at once, but not more than every 5 minutes") {
       for
         fakes     <- ZIO.service[Fakes]

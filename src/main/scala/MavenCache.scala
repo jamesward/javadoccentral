@@ -18,8 +18,9 @@ import javax.sql.DataSource
  *
  *  - '''Versions''' (`maven-metadata.xml`): served from Postgres; a row older than
  *    [[metadataTtl]] (or [[fallbackTtl]] when the GCS mirror served it) is served
- *    and refreshed in the background with a conditional request. A version the row
- *    doesn't list refreshes it at once, at most every [[unknownVersionRefresh]].
+ *    and refreshed in the background with a conditional request. A row older than
+ *    [[metadataMaxStale]] is refreshed before answering instead (#277). A version
+ *    the row doesn't list refreshes it at once, at most every [[unknownVersionRefresh]].
  *  - '''Group listings''': the same, with [[listingTtl]] and [[unknownArtifactRefresh]].
  *  - '''Not found''': only repo1's answer (the library fails with a temporary error
  *    otherwise), kept for [[notFoundTtl]], or [[malformedTtl]] for coordinates Maven
@@ -36,6 +37,14 @@ object MavenCache:
 
   val metadataTtl: Duration           = 1.hour
   val fallbackTtl: Duration           = 10.minutes
+  /**
+   * The oldest versions row still served while it revalidates in the background.
+   * A row is refreshed only when read, so a rarely read artifact's row can be days
+   * old: served stale, its first read after a release answered the old latest
+   * version (#277: `includePreReleases=true` said koog 1.3.0 a day after 1.4.0,
+   * because that request came first and the next one got the refreshed row).
+   */
+  val metadataMaxStale: Duration      = 6.hours
   val listingTtl: Duration            = 24.hours
   val unknownVersionRefresh: Duration = 5.minutes
   val unknownArtifactRefresh: Duration = 10.minutes
@@ -108,7 +117,7 @@ object MavenCache:
               val versions = cached.value.versions.map(Version(_))
               val ttl = if cached.fromFallback then fallbackTtl else metadataTtl
               val unknown = wanted.exists(v => !versions.contains(v)) && cached.age > unknownVersionRefresh
-              if unknown then fetchVersions(ga, Some(cached.value)).orElseSucceed(versions)
+              if unknown || cached.age > metadataMaxStale then fetchVersions(ga, Some(cached.value)).orElseSucceed(versions)
               else refreshInBackground(s"metadata $ga", fetchVersions(ga, Some(cached.value)).unit).when(cached.age > ttl).as(versions)
 
   private def uncachedVersions(ga: GroupArtifact): ZIO[MavenCentralRepo, VersionsError, Seq[Version]] =
