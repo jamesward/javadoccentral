@@ -660,6 +660,11 @@ so keep it free of this app's types. In short:
 - Indexing (`SymbolSearch.Indexing`), symbol search (`SymbolSearch.Resolution`)
   and artifact-name search (`SymbolSearch.NameSearch`) are `StateMachine`s (see
   "State machines" under Coding Style).
+- Browsing adds artifacts to the index: loading a javadoc jar's `index.html`, or a version
+  page with no `index.html` (`VersionPage.SourceDocsIndex` / `FileList`, via `Web.indexBrowsed`),
+  runs `indexJavadocContents`, as do the MCP/REST javadoc tools. Search only finds indexed
+  artifacts, and a name match on an unrelated artifact stops it before AI search ("kotlin
+  coroutines" found only `cloud-kotlin-coroutines` until kotlinx-coroutines was browsed).
 - `SymbolIndex.indexable` drops doc pages that aren't symbols (`index-all`,
   `.static-page`). LIKE wildcards in queries are escaped (`escapeLike`).
 - GIN trigram indexes bloat ~4× under per-artifact rewrites; compact with

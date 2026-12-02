@@ -323,7 +323,7 @@ object Web:
       .encode.stripPrefix("?")
 
   def withVersion(groupId: MavenCentral.GroupId, artifactId: MavenCentral.ArtifactId, version: MavenCentral.Version, request: Request):
-      Handler[MavenCache & Extractor.LatestCache & Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolIndex, Nothing, (MavenCentral.GroupId, MavenCentral.ArtifactId, MavenCentral.Version, Path, Request), Response] =
+      Handler[MavenCache & Extractor.LatestCache & Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolIndex & SymbolSearch.SymbolSearchGuard, Nothing, (MavenCentral.GroupId, MavenCentral.ArtifactId, MavenCentral.Version, Path, Request), Response] =
     val groupArtifactVersion = MavenCentral.GroupArtifactVersion(groupId, artifactId, version)
 
     if acceptsMarkdown(request) then
@@ -376,7 +376,16 @@ object Web:
             case _: (MavenCentral.GroupIdOrArtifactIdNotFoundError | Extractor.LatestNotFound) =>
               ZIO.succeed(Response.redirect(URL(groupArtifactVersion.noVersion.toPath)))
         else
-          VersionPage.run(groupArtifactVersion).map(VersionPage.render)
+          VersionPage.run(groupArtifactVersion).tap(indexBrowsed).map(VersionPage.render)
+
+  /** Adds a browsed version to the symbol index, as loading a javadoc jar's `index.html` does:
+   *  a page with no `index.html` (dokka markdown, or docs read from the sources jar) would
+   *  otherwise never make its artifact findable by search. */
+  private def indexBrowsed(page: VersionPage.Page): ZIO[Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolIndex & SymbolSearch.SymbolSearchGuard, Nothing, Unit] =
+    page match
+      case VersionPage.SourceDocsIndex(gav, _, _) => SymbolSearch.indexJavadocContents(gav)
+      case VersionPage.FileList(gav, _, _)        => SymbolSearch.indexJavadocContents(gav)
+      case _                                      => ZIO.unit
 
   /** Best-effort `Content-Type` for the bytes of a jar entry, based on the
    *  entry's filename suffix. `text/html` is the dominant case; others

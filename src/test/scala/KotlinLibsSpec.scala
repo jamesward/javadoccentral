@@ -492,6 +492,31 @@ object KotlinLibsSpec extends ZIOSpecDefault:
             llmsMd.contains("[okio.Buffer](https://www.javadocs.dev/com.squareup.okio/okio-jvm/3.16.0/okio/okio/-buffer/index.md)"),
           )
       @@ MavenCentralRetry.aspect,
+
+      // Browsing a version page is what adds most artifacts to search. These two versions have no
+      // `index.html` (whose load used to be the only browse trigger), and no other test indexes them.
+      test("browse: a version page with no index.html adds the artifact to search"):
+        val pages = List(
+          gav("com.louiscad.splitties", "splitties-toast", "3.0.0"), // docs from the sources jar
+          gav("com.squareup.okio", "okio", "3.0.0"),                 // dokka markdown pages
+        )
+        def indexed(g: GroupArtifactVersion) =
+          SymbolIndex.indexedVersion(g.noVersion).repeat(
+            Schedule.recurUntil[Option[MavenCentral.Version]](_.contains(g.version)) && Schedule.spaced(500.millis) && Schedule.recurs(60)
+          ).map(_._1)
+        for
+          before   <- ZIO.foreach(pages)(g => SymbolIndex.indexedVersion(g.noVersion))
+          statuses <- ZIO.foreach(pages)(g => get(URL(Path.root / g.groupId.toString / g.artifactId.toString / g.version.toString)).map(_._1.status))
+          after    <- ZIO.foreach(pages)(indexed)
+          found    <- ZIO.foreach(pages)(g => SymbolSearch.searchGroupArtifacts(g.artifactId.toString))
+        yield
+          assertTrue(
+            before.forall(_.isEmpty),
+            statuses.forall(_ == Status.Ok),
+            after == pages.map(g => Some(g.version)),
+            pages.zip(found).forall((g, artifacts) => artifacts.contains(g.noVersion)),
+          )
+      @@ MavenCentralRetry.aspect,
     ),
   ).provide(
     Server.defaultWith(_.onAnyOpenPort),
