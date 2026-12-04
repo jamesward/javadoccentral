@@ -10,6 +10,7 @@ import zio.concurrent.ConcurrentMap
 import zio.http.Client
 import zio.json.*
 
+import java.util.concurrent.atomic.LongAdder
 import javax.sql.DataSource
 
 /**
@@ -19,8 +20,12 @@ import javax.sql.DataSource
  *
  * [[parsed]] answers from Postgres, or parses the version on a daemon fiber that keeps
  * going if the request gives up: concurrent requests for one version share it, and one
- * that waits longer than `Extractor.missWait` gets `JarBusy` (a 503 "retry"), like a slow
- * jar fetch. If Postgres is unavailable (logged), versions are parsed again on each request.
+ * that waits longer than `missWait` gets `JarBusy` (a 503 "retry"), like a slow jar fetch,
+ * logged as `Sources parse busy` and counted in `busy`. If Postgres is unavailable
+ * (logged), versions are parsed again on each request.
+ *
+ * The sources jar is fetched before the parse permit is taken (see [[whenSources]]), so a
+ * version without one answers at once instead of queueing behind a long parse (#283).
  */
 case class SourceDocsStore(
   dataSource: DataSource,
@@ -29,7 +34,11 @@ case class SourceDocsStore(
   locating: ConcurrentMap[GroupArtifactVersion, Promise[Extractor.JarError | SymbolSource.Unavailable, Option[Int]]],
   /** One parse at a time, of docs or of locations. */
   parsing: Semaphore,
-)
+  /** How long a request waits for a shared parse before it answers `JarBusy`. */
+  missWait: Duration,
+):
+  /** Requests answered `JarBusy` while a parse ran, for the `cache stats` log line. */
+  val busy: LongAdder = LongAdder()
 
 object SourceDocsStore:
 
@@ -37,13 +46,16 @@ object SourceDocsStore:
   val unusedFor: Duration = 30.days
 
   val layer: ZLayer[DataSource, Nothing, SourceDocsStore] =
+    layerWith(Extractor.missWait)
+
+  def layerWith(missWait: Duration): ZLayer[DataSource, Nothing, SourceDocsStore] =
     ZLayer.fromZIO:
       for
         dataSource <- ZIO.service[DataSource]
         inFlight   <- ConcurrentMap.empty[GroupArtifactVersion, Promise[Extractor.JarError, Option[List[Summary]]]]
         locating   <- ConcurrentMap.empty[GroupArtifactVersion, Promise[Extractor.JarError | SymbolSource.Unavailable, Option[Int]]]
         parsing    <- Semaphore.make(1)
-      yield SourceDocsStore(dataSource, inFlight, locating, parsing)
+      yield SourceDocsStore(dataSource, inFlight, locating, parsing, missWait)
 
   type Env = SourceDocsStore & Extractor.SourcesCache & Client & MavenCentralRepo
 
@@ -61,14 +73,41 @@ object SourceDocsStore:
       store   <- ZIO.service[SourceDocsStore]
       promise <- Promise.make[Extractor.JarError, Option[List[Summary]]]
       running <- store.inFlight.putIfAbsent(gav, promise)
-      _       <- store.parsing.withPermit(parseAndSave(gav))
+      _       <- whenSources(gav)(parseAndSave(gav))
                    .intoPromise(promise)
                    .ensuring(store.inFlight.remove(gav))
                    .forkDaemon
                    .when(running.isEmpty)
-      parsed  <- running.getOrElse(promise).await
-                   .timeoutFail(Extractor.JarBusy(gav, s"its sources are still being read after ${Extractor.missWait.render}"))(Extractor.missWait)
+      parsed  <- awaitParse(gav, running.getOrElse(promise))
     yield parsed
+
+  /**
+   * Runs `parse` under the one parse permit if the version has a sources jar, else `None`.
+   * The jar is fetched first, outside the permit (its fetch is bounded by the sources
+   * bulkhead), so a version without one doesn't wait behind a parse: a walk through
+   * microsoft-graph's versions, ~65 s of parsing each, held up unrelated 404s (#283).
+   * `parse` fetches the jar again, a cache hit, rather than holding a handle while it waits.
+   */
+  def whenSources[E, A](gav: GroupArtifactVersion)(parse: ZIO[Env, E, Option[A]]): ZIO[Env, E | Extractor.JarError, Option[A]] =
+    ZIO.serviceWithZIO[Extractor.SourcesCache](_.get(gav)).foldZIO(
+      {
+        case _: MavenCentral.NotFoundError => ZIO.none
+        case other                         => ZIO.fail(other)
+      },
+      _ => ZIO.serviceWithZIO[SourceDocsStore](_.parsing.withPermit(parse)),
+    )
+
+  /** Waits at most `missWait` for a shared parse; then `JarBusy`, logged (the guard's
+   *  annotations add `client_ip`) and counted. The parse keeps going. */
+  def awaitParse[E, A](gav: GroupArtifactVersion, parse: Promise[E, A]): ZIO[SourceDocsStore, E | Extractor.JarBusy, A] =
+    ZIO.serviceWithZIO[SourceDocsStore]: store =>
+      val reason = s"its sources are still being read after ${store.missWait.render}"
+      parse.await.timeoutFail(Extractor.JarBusy(gav, reason))(store.missWait)
+        .tapError:
+          case _: Extractor.JarBusy =>
+            ZIO.succeed(store.busy.increment()) *>
+              ZIO.logAnnotate(LogAnnotation("gav", gav.toString), LogAnnotation("reason", reason))(ZIO.logInfo("Sources parse busy"))
+          case _ => ZIO.unit
 
   private def parseAndSave(gav: GroupArtifactVersion): ZIO[Env, Extractor.JarError, Option[List[Summary]]] =
     // Another parse may have saved it while this one waited for the permit.
