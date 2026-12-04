@@ -429,7 +429,8 @@ object MCP:
   /** The definition's source, as text for an agent; shared with the REST API. */
   def symbolSource(query: SymbolSourceQuery): ZIO[SymbolSource.Env & MavenCache, String, String] =
     for
-      version <- ZIO.fromOption(query.version).orElse(
+      // Clients such as MCP Inspector send "" for an optional field left blank.
+      version <- ZIO.fromOption(query.version.filterNot(_.toString.isBlank)).orElse(
                    MavenCache.latest(GroupArtifact(query.groupId, query.artifactId)).mapError(ErrorMessages.latest)
                  )
       gav      = GroupArtifactVersion(query.groupId, query.artifactId, version)

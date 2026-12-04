@@ -237,6 +237,13 @@ object SymbolSourceSpec extends ZIOSpecDefault:
         yield assertTrue(text.contains(s"dev.zio:zio-cache_3:$latest"))
       @@ MavenCentralRetry.aspect,
 
+      test("a blank version (MCP Inspector sends \"\") means the latest release"):
+        for
+          latest <- Extractor.latest(GroupArtifact(zioCache.groupId, zioCache.artifactId))
+          text   <- MCP.symbolSource(query(zioCache, "zio.cache.Cache.get").copy(version = Some(Version(""))))
+        yield assertTrue(text.contains(s"dev.zio:zio-cache_3:$latest"))
+      @@ MavenCentralRetry.aspect,
+
       test("a version is located once: later lookups come from Postgres"):
         val g = gav("dev.zio", "zio-cache_3", "0.2.3")
         for
