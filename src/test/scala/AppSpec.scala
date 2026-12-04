@@ -518,6 +518,9 @@ object AppSpec extends ZIOSpecDefault:
           // /SKILL.md is a valid Agent Skill (markdown + required frontmatter)
           skillResp.status.isSuccess,
           skillResp.header(Header.ContentType).exists(_.renderedValue.contains("markdown")),
+          // without a charset, browsers show the UTF-8 em dashes as "â€”"
+          skillResp.header(Header.ContentType).exists(_.renderedValue.toLowerCase.contains("charset=utf-8")),
+          skillBody.contains("—"),
           skillBody.contains("name: javadocs"),
           skillBody.contains("description:"),
           // discovery index has the v0.2.0 shape and required per-skill fields
@@ -531,6 +534,7 @@ object AppSpec extends ZIOSpecDefault:
           idxBody.contains(s"\"digest\":\"$digest\""),
           // llms.txt advertises the skill + discovery index
           llmsResp.status.isSuccess,
+          llmsResp.header(Header.ContentType).exists(_.renderedValue.toLowerCase.contains("charset=utf-8")),
           llmsBody.contains("https://www.javadocs.dev/SKILL.md"),
           llmsBody.contains("/.well-known/agent-skills/index.json"),
           llmsBody.contains("https://www.javadocs.dev/openapi.json"),

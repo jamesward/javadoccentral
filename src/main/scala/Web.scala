@@ -33,8 +33,19 @@ object Web:
   private def prefersHtml(request: Request): Boolean =
     request.header(Accept).exists(_.mimeTypes.exists(_.mediaType == MediaType.text.html))
 
+  // A text Content-Type without `charset` makes browsers decode UTF-8 as
+  // windows-1252, so an em dash shows up as "â€”". Name the charset.
+  private def utf8ContentType(mediaType: MediaType): Headers =
+    Headers(Header.ContentType(mediaType, charset = Some(java.nio.charset.StandardCharsets.UTF_8.nn)))
+
+  private def utf8Response(content: String, mediaType: MediaType): Response =
+    Response(headers = utf8ContentType(mediaType), body = Body.fromString(content))
+
   private def markdownResponse(content: String): Response =
-    Response.text(content).contentType(MediaType.text.markdown)
+    utf8Response(content, MediaType.text.markdown)
+
+  private def plainTextResponse(content: String): Response =
+    utf8Response(content, MediaType.text.plain)
 
   // Browse redirects belong to browse handlers rather than a global aspect;
   // REST endpoints use the same query parameter names without redirecting.
@@ -758,7 +769,7 @@ object Web:
   private val skillMdBytes: Array[Byte] = skillMd.getBytes(java.nio.charset.StandardCharsets.UTF_8)
 
   val skillMarkdown: Response =
-    Response(body = Body.fromArray(skillMdBytes)).contentType(MediaType.text.markdown)
+    Response(headers = utf8ContentType(MediaType.text.markdown), body = Body.fromArray(skillMdBytes))
 
   private val skillDigest: String =
     "sha256:" + java.security.MessageDigest.getInstance("SHA-256")
@@ -875,7 +886,7 @@ object Web:
           val groups = groupArtifacts.map(_.groupId).toSeq.sortBy(_.toString)
           val md = llmsHeader + "\n## Groups\n\n" +
             groups.map(g => s"- [$g](https://www.javadocs.dev/llms/$g)").mkString("\n") + "\n"
-          Response.text(md)
+          plainTextResponse(md)
       )
 
   def llmsGroup(gId: MavenCentral.GroupId, @unused request: Request): Handler[SymbolIndex, Nothing, (MavenCentral.GroupId, Request), Response] =
@@ -892,7 +903,7 @@ object Web:
               filtered.toSeq.sortBy(_.artifactId.toString).map: ga =>
                 s"- [${ga.artifactId}](https://www.javadocs.dev/llms/$gId/${ga.artifactId})"
               .mkString("\n") + "\n"
-            Response.text(md)
+            plainTextResponse(md)
       )
 
   def llmsArtifact(gId: MavenCentral.GroupId, aId: MavenCentral.ArtifactId, @unused request: Request): Handler[MavenCache & MavenCentralRepo, Nothing, (MavenCentral.GroupId, MavenCentral.ArtifactId, Request), Response] =
@@ -901,14 +912,14 @@ object Web:
     .flatMap: versions =>
       val md = s"# $gId:$aId\n\n## Versions\n\n" +
         versions.map(v => s"- [$v](https://www.javadocs.dev/llms/$gId/$aId/$v)").mkString("\n") + "\n"
-      Response.text(md).toHandler
+      plainTextResponse(md).toHandler
     .catchAll: _ =>
       Response(status = Status.NotFound, body = Body.fromString(s"Artifact $gId:$aId not found")).toHandler
 
   def llmsVersion(gId: MavenCentral.GroupId, aId: MavenCentral.ArtifactId, ver: MavenCentral.Version, @unused request: Request): Handler[Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolIndex, Nothing, (MavenCentral.GroupId, MavenCentral.ArtifactId, MavenCentral.Version, Request), Response] =
     val groupArtifactVersion = MavenCentral.GroupArtifactVersion(gId, aId, ver)
     Handler.fromResponseZIO:
-      ApiDocs.contents(groupArtifactVersion).map(contents => Response.text(symbolsMarkdown(groupArtifactVersion, contents) + "\n"))
+      ApiDocs.contents(groupArtifactVersion).map(contents => plainTextResponse(symbolsMarkdown(groupArtifactVersion, contents) + "\n"))
       .catchAll:
         case _: JarCache.UpstreamUnavailableError =>
           ZIO.succeed(upstreamUnavailable)
