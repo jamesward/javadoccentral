@@ -66,7 +66,7 @@ scalaVersion := "3.10.1"
 
 // SkillsJars
 skillsJarsOutputDir := Some(file(".kiro/skills"))
-libraryDependencies += "com.jamesward" % "skills" % "0.0.29" % Skills
+libraryDependencies += "com.jamesward" % "skills" % "0.0.30" % Skills
 
 libraryDependencies ++= Seq(
   "dev.zio" %% "zio"                   % zioVersion,
