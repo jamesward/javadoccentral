@@ -216,13 +216,12 @@ object SymbolSource:
       store   <- ZIO.service[SourceDocsStore]
       promise <- Promise.make[Extractor.JarError | Unavailable, Option[Int]]
       running <- store.locating.putIfAbsent(gav, promise)
-      _       <- store.parsing.withPermit(locateAndSave(gav))
+      _       <- SourceDocsStore.whenSources(gav)(locateAndSave(gav))
                    .intoPromise(promise)
                    .ensuring(store.locating.remove(gav))
                    .forkDaemon
                    .when(running.isEmpty)
-      count   <- running.getOrElse(promise).await
-                   .timeoutFail(Extractor.JarBusy(gav, s"its sources are still being read after ${Extractor.missWait.render}"))(Extractor.missWait)
+      count   <- SourceDocsStore.awaitParse(gav, running.getOrElse(promise))
     yield count
 
   private def locateAndSave(gav: GroupArtifactVersion): ZIO[Env, Extractor.JarError | Unavailable, Option[Int]] =

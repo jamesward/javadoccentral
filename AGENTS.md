@@ -748,7 +748,13 @@ okio, splitties), its Java, Scala and Kotlin API is read from the sources jar in
   `jsonb_to_recordset`), so a version is parsed once (`SourceDocsFallbackSpec`
   counts "Sources parsed" logs). One parse at a time (a semaphore: a big jar takes
   seconds and ~100MB of transient heap), on a daemon shared by concurrent requests;
-  a request waits `Extractor.missWait` and then gets `JarBusy` (503, retry). Pruned
+  a request waits `Extractor.missWait` and then gets `JarBusy` (503, retry), logged as
+  `Sources parse busy` and counted as `sourcesParseBusy` in `cache stats`. The sources
+  jar is fetched before the permit (`SourceDocsStore.whenSources`, also used by
+  `SymbolSource`), so a version without one answers at once: when a client walked
+  microsoft-graph's versions (~65 s of parsing each), unrelated not-found pages waited
+  behind the parses and answered 503 (#283, `ParseBusySpec`). Reading the entries stays
+  inside the permit: it loads every file into heap. Pruned
   daily after 30 days unread. A version with no Java, Scala or Kotlin is stored
   with 0 declarations, so it isn't re-read. Coordinates holding NUL skip
   the database, as in `MavenCache` (`MalformedCoordinatesSpec` caught the WARN).

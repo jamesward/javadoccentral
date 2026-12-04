@@ -125,7 +125,7 @@ object App extends ZIOAppDefault:
       LogAnnotation("threads", threadCount.toString),
     )
 
-  private val logCacheStats: ZIO[Extractor.JavadocCache & Extractor.SourcesCache, Nothing, Unit] =
+  private val logCacheStats: ZIO[Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore, Nothing, Unit] =
     for
       javadocCacheSize  <- ZIO.serviceWithZIO[Extractor.JavadocCache](_.cache.size)
       sourcesCacheSize  <- ZIO.serviceWithZIO[Extractor.SourcesCache](_.cache.size)
@@ -137,6 +137,7 @@ object App extends ZIOAppDefault:
       sourcesFetch      <- ZIO.serviceWithZIO[Extractor.SourcesCache](_.misses.metrics)
       javadocBusy       <- ZIO.serviceWith[Extractor.JavadocCache](_.busy.sumThenReset())
       sourcesBusy       <- ZIO.serviceWith[Extractor.SourcesCache](_.busy.sumThenReset())
+      parseBusy         <- ZIO.serviceWith[SourceDocsStore](_.busy.sumThenReset())
       upstream          <- UpstreamStats.snapshotAndReset
       statsAnnotations   = (List(
         LogAnnotation("javadocEntries", javadocCacheSize.toString),
@@ -150,6 +151,8 @@ object App extends ZIOAppDefault:
         // Busy answers (bulkhead full, or still fetching) since the last line.
         LogAnnotation("javadocFetchBusy", javadocBusy.toString),
         LogAnnotation("sourcesFetchBusy", sourcesBusy.toString),
+        // Busy answers while a sources parse ran (SourceDocsStore.awaitParse).
+        LogAnnotation("sourcesParseBusy", parseBusy.toString),
         // Outgoing requests per host and outcome since the last line (see UpstreamStats).
         LogAnnotation("upstream", upstream),
       ) ++ jvmMemAnnotations)
