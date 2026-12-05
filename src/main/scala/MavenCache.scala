@@ -31,7 +31,7 @@ import javax.sql.DataSource
  * Maven Central directly (logged). A stale row is served when Maven Central
  * can't be reached.
  */
-case class MavenCache(dataSource: DataSource, refreshing: ConcurrentMap[String, Promise[Nothing, Unit]])
+case class MavenCache(dataSource: DataSource, refreshing: ConcurrentMap[String, Promise[Nothing, Unit]], health: Db.Health)
 
 object MavenCache:
 
@@ -65,7 +65,8 @@ object MavenCache:
       for
         ds         <- ZIO.service[DataSource]
         refreshing <- ConcurrentMap.empty[String, Promise[Nothing, Unit]]
-      yield MavenCache(ds, refreshing)
+        health     <- Db.Health.make("maven-cache")
+      yield MavenCache(ds, refreshing, health)
 
   private case class MetadataRow(versions: Vector[String], etag: Option[String], lastModified: Option[OffsetDateTime], fromFallback: Boolean, fetchedAt: OffsetDateTime) derives DbCodec
   private case class ListingRow(artifactIds: Vector[String], fromFallback: Boolean, fetchedAt: OffsetDateTime) derives DbCodec
@@ -220,9 +221,13 @@ object MavenCache:
 
   // ---- Postgres ----
 
+  /** Runs a query through the store's [[Db.Health]]: `read` is a read, everything else writes. A
+   *  failure is logged (unless it was [[Db.Skipped]]) and answers `fallback`. */
   private def withDb[A](what: String, fallback: => A)(f: DataSource ?=> Task[A]): ZIO[MavenCache, Nothing, A] =
-    ZIO.serviceWithZIO[MavenCache](cache => f(using cache.dataSource))
-      .catchAllCause(cause => ZIO.logWarningCause(s"Maven cache $what failed", cause).as(fallback))
+    val access = if what == "read" then Db.Access.Read else Db.Access.Write
+    ZIO.serviceWithZIO[MavenCache](cache => cache.health(access)(f(using cache.dataSource)))
+      .catchAllCause: cause =>
+        (if Db.skipped(cause) then ZIO.unit else ZIO.logWarningCause(s"Maven cache $what failed", cause)).as(fallback)
 
   private def age(at: OffsetDateTime): UIO[Duration] =
     Clock.instant.map(now => Duration.fromInterval(at.toInstant.nn, now))

@@ -9,11 +9,16 @@ import zio.*
 import javax.sql.DataSource
 
 /** The Postgres-backed symbol index (schema: `db/migration`). Lookups are case-insensitive. */
-case class SymbolIndex(dataSource: DataSource)
+case class SymbolIndex(dataSource: DataSource, health: Db.Health)
 
 object SymbolIndex:
 
-  val layer: ZLayer[DataSource, Nothing, SymbolIndex] = ZLayer.fromFunction(SymbolIndex(_))
+  val layer: ZLayer[DataSource, Nothing, SymbolIndex] =
+    ZLayer.fromZIO(ZIO.service[DataSource].zipWith(Db.Health.make("symbol-index"))(SymbolIndex(_, _)))
+
+  /** Whether an index write would be sent now: indexing reads a whole jar, only worth it if it's saved. */
+  val writable: ZIO[SymbolIndex, Nothing, Boolean] =
+    ZIO.serviceWithZIO[SymbolIndex](_.health.writable)
 
   private case class Row(groupId: String, artifactId: String) derives DbCodec:
     def groupArtifact: GroupArtifact = GroupArtifact(GroupId(groupId), ArtifactId(artifactId))
@@ -41,7 +46,10 @@ object SymbolIndex:
     Option.when(parts.nonEmpty)(parts.map(escapeLike).mkString("%", "%", "%"))
 
   private def withDataSource[A](f: DataSource ?=> Task[A]): ZIO[SymbolIndex, Throwable, A] =
-    ZIO.serviceWithZIO[SymbolIndex](index => f(using index.dataSource))
+    withAccess(Db.Access.Read)(f)
+
+  private def withAccess[A](access: Db.Access)(f: DataSource ?=> Task[A]): ZIO[SymbolIndex, Throwable, A] =
+    ZIO.serviceWithZIO[SymbolIndex](index => index.health(access)(f(using index.dataSource)))
 
   def indexedVersion(groupArtifact: GroupArtifact): ZIO[SymbolIndex, Throwable, Option[Version]] =
     withDataSource:
@@ -54,7 +62,7 @@ object SymbolIndex:
    * transaction, unless a newer version is already indexed. Returns whether it wrote.
    */
   def replace(gav: GroupArtifactVersion, fqns: Set[String]): ZIO[SymbolIndex, Throwable, Boolean] =
-    withDataSource:
+    withAccess(Db.Access.Write):
       transaction("replace symbols"):
         replaceInTransaction(gav, fqns.filter(indexable).toSeq)
 

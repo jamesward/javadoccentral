@@ -21,8 +21,8 @@ import javax.sql.DataSource
  * [[parsed]] answers from Postgres, or parses the version on a daemon fiber that keeps
  * going if the request gives up: concurrent requests for one version share it, and one
  * that waits longer than `missWait` gets `JarBusy` (a 503 "retry"), like a slow jar fetch,
- * logged as `Sources parse busy` and counted in `busy`. If Postgres is unavailable
- * (logged), versions are parsed again on each request.
+ * logged as `Sources parse busy` and counted in `busy`. While Postgres is read-only or
+ * unreachable ([[Db.Health]]), a version that isn't stored isn't parsed: it answers `JarBusy`.
  *
  * The sources jar is fetched before the parse permit is taken (see [[whenSources]]), so a
  * version without one answers at once instead of queueing behind a long parse (#283).
@@ -36,6 +36,8 @@ case class SourceDocsStore(
   parsing: Semaphore,
   /** How long a request waits for a shared parse before it answers `JarBusy`. */
   missWait: Duration,
+  /** What this store learned about Postgres; shared with [[SymbolSource]]. */
+  health: Db.Health,
 ):
   /** Requests answered `JarBusy` while a parse ran, for the `cache stats` log line. */
   val busy: LongAdder = LongAdder()
@@ -55,7 +57,8 @@ object SourceDocsStore:
         inFlight   <- ConcurrentMap.empty[GroupArtifactVersion, Promise[Extractor.JarError, Option[List[Summary]]]]
         locating   <- ConcurrentMap.empty[GroupArtifactVersion, Promise[Extractor.JarError | SymbolSource.Unavailable, Option[Int]]]
         parsing    <- Semaphore.make(1)
-      yield SourceDocsStore(dataSource, inFlight, locating, parsing, missWait)
+        health     <- Db.Health.make("source-docs")
+      yield SourceDocsStore(dataSource, inFlight, locating, parsing, missWait, health)
 
   type Env = SourceDocsStore & Extractor.SourcesCache & Client & MavenCentralRepo
 
@@ -68,7 +71,15 @@ object SourceDocsStore:
       case Some(stored) => ZIO.some(stored)
       case None         => parseShared(gav)
 
+  /** Parses only when the result can be saved: while Postgres is read-only or unreachable,
+   *  parsing on every request (up to a minute each for microsoft-graph) would queue every
+   *  sources-backed page behind the parse permit, so they answer `JarBusy` (503, retry). */
   private def parseShared(gav: GroupArtifactVersion): ZIO[Env, Extractor.JarError, Option[List[Summary]]] =
+    ZIO.serviceWithZIO[SourceDocsStore](_.health.writable).flatMap: writable =>
+      if writable || !storable(gav) then parseSharedNow(gav)
+      else ZIO.fail(Extractor.JarBusy(gav, "its sources can't be stored right now (the database is read-only or unreachable)"))
+
+  private def parseSharedNow(gav: GroupArtifactVersion): ZIO[Env, Extractor.JarError, Option[List[Summary]]] =
     for
       store   <- ZIO.service[SourceDocsStore]
       promise <- Promise.make[Extractor.JarError, Option[List[Summary]]]
@@ -151,11 +162,15 @@ object SourceDocsStore:
   def storable(gav: GroupArtifactVersion): Boolean =
     !gav.toString.contains('\u0000')
 
+  /** Runs a query through the store's [[Db.Health]]: `read` is a read, everything else writes. A
+   *  failure is logged (unless it was [[Db.Skipped]]) and answers `fallback`. */
   private def withDb[A](gav: GroupArtifactVersion, what: String, fallback: => A)(f: DataSource ?=> Task[A]): ZIO[SourceDocsStore, Nothing, A] =
     if !storable(gav) then ZIO.succeed(fallback)
     else
-      ZIO.serviceWithZIO[SourceDocsStore](store => f(using store.dataSource))
-        .catchAllCause(cause => ZIO.logWarningCause(s"Source docs $what failed", cause).as(fallback))
+      val access = if what == "read" then Db.Access.Read else Db.Access.Write
+      ZIO.serviceWithZIO[SourceDocsStore](store => store.health(access)(f(using store.dataSource)))
+        .catchAllCause: cause =>
+          (if Db.skipped(cause) then ZIO.unit else ZIO.logWarningCause(s"Source docs $what failed", cause)).as(fallback)
 
   private case class SummaryRow(id: String, fqn: String, kind: String, signature: String) derives DbCodec
   private case class DeclarationRow(fqn: String, kind: String, signature: String, path: String, line: Int, doc: Option[String], members: String) derives DbCodec
@@ -223,6 +238,6 @@ object SourceDocsStore:
   val prune: ZIO[SourceDocsStore, Nothing, Unit] =
     val days = unusedFor.toDays.toInt
     ZIO.serviceWithZIO[SourceDocsStore](store =>
-      sql"delete from source_docs where accessed_at < now() - make_interval(days => $days)".zUpdate(using store.dataSource)
+      store.health(Db.Access.Write)(sql"delete from source_docs where accessed_at < now() - make_interval(days => $days)".zUpdate(using store.dataSource))
     ).catchAllCause(cause => ZIO.logWarningCause("Source docs prune failed", cause).as(0))
       .flatMap(versions => ZIO.logAnnotate(LogAnnotation("versions", versions.toString))(ZIO.logInfo("Source docs pruned")))

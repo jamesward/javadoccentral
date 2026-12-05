@@ -674,6 +674,17 @@ so keep it free of this app's types. In short:
 - The pool starts even if Postgres is down (`initializationFailTimeout = -1`):
   browsing javadocs doesn't depend on the index, and search fails (logged)
   until the database is back.
+- **Outages and read-only mode** (`Db.Health`, `DbOutageSpec`): each store
+  (`maven-cache`, `source-docs` (shared with `SymbolSource`), `symbol-index`)
+  learns from its failures' SQLSTATE. Unreachable (08/28/57P/53300, a Hikari
+  timeout) skips all its queries for 30 s; read-only (25006/42501, e.g. during
+  a Heroku plan change) skips writes and keeps reads. Skipped queries fail with
+  `Db.Skipped`, which callers don't log; the state changes log once (`Database
+  unreachable` / `Database read-only` / `Database back`). Work only worth doing
+  if it's saved checks `writable` first: sources aren't parsed (`JarBusy`),
+  definitions aren't located (`SymbolSource.Unavailable`), indexing is skipped.
+  On the Dec 5 2026 essential-2 upgrade the rotated role was "not permitted to
+  log in" for ~3 minutes after the dyno restarted: every query had waited 5 s.
 - `Db.connectionTimeout` (5 s) is how long a query waits for one of the 5 pool
   connections. Keep it well under Heroku's 30 s router timeout: at Hikari's
   default (30 s) a busy or unreachable database turned `/sitemap/...` requests
@@ -756,7 +767,12 @@ okio, splitties), its Java, Scala and Kotlin API is read from the sources jar in
   behind the parses and answered 503 (#283, `ParseBusySpec`). Reading the entries stays
   inside the permit: it loads every file into heap. Pruned
   daily after 30 days unread. A version with no Java, Scala or Kotlin is stored
-  with 0 declarations, so it isn't re-read. Coordinates holding NUL skip
+  with 0 declarations, so it isn't re-read.
+  Size (Dec 5 2026): `source_doc` was 1.4 GB of the 1.7 GB database, about 860 MB
+  of it microsoft-graph (empty javadoc jar, 24 MB sources jar: 20,000 declarations,
+  ~26 MB per version, 33 versions walked by a client, none read again). 4,000 of
+  4,145 stored versions were read once. The plan allows 32 GB, so 30-day retention
+  stays; if it ever needs cutting, prune versions read only at parse time sooner. Coordinates holding NUL skip
   the database, as in `MavenCache` (`MalformedCoordinatesSpec` caught the WARN).
 - `ApiDocs` (a `StateMachine`): javadoc symbols if any, else the sources. MCP, REST,
   `/llms` and the symbol index call `ApiDocs.contents` / `.page` / `.index`, not

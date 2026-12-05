@@ -77,3 +77,107 @@ object Db:
 
   val fromEnv: ZLayer[Any, Throwable, DataSource] =
     ZLayer.fromZIO(jdbcFromEnv).flatMap(env => dataSourceLayer(env.get, "javadocs", 5))
+
+  /** Whether a query reads or writes: a read-only database still answers reads. */
+  enum Access derives CanEqual:
+    case Read, Write
+
+  /** A query that wasn't sent: Postgres was unreachable or read-only a moment ago. */
+  final case class Skipped(reason: String) extends RuntimeException(reason, null, false, false)
+
+  /** Whether a failure is a [[Skipped]] query, which callers don't log again. */
+  def skipped(cause: Cause[Throwable]): Boolean =
+    cause.failureOption.exists(_.isInstanceOf[Skipped])
+
+  /** What a failure says about the database. */
+  enum Problem derives CanEqual:
+    /** No connection: down, restarting, credentials rotated, or the pool timed out. */
+    case Unreachable
+    /** Connected, but writes are refused (a Heroku plan change or maintenance). */
+    case ReadOnly
+
+  /** A failure's [[Problem]], from the SQLSTATEs in its chain; `None` for an ordinary query error. */
+  def problem(t: Throwable): Option[Problem] =
+    def states(e: Throwable | Null, depth: Int): List[Throwable] =
+      Option(e).filter(_ => depth <= 10).toList.flatMap: t =>
+        val next = t match
+          case sql: java.sql.SQLException => Option(sql.getNextException).toList
+          case _                          => Nil
+        t :: next ++ states(t.getCause, depth + 1)
+    states(t, 0).collectFirst(Function.unlift(classify))
+
+  private def classify(t: Throwable): Option[Problem] = t match
+    case _: java.sql.SQLTransientConnectionException => Some(Problem.Unreachable)
+    case sql: java.sql.SQLException =>
+      Option(sql.getSQLState).flatMap: state =>
+        // 25006 read_only_sql_transaction; 42501 insufficient_privilege (writes revoked).
+        if state == "25006" || state == "42501" then Some(Problem.ReadOnly)
+        // 08 connection exceptions, 28 authorization (a rotated or disabled role),
+        // 57P operator intervention (shutdown, cannot connect now), 53300 too many connections.
+        else if state.startsWith("08") || state.startsWith("28") || state.startsWith("57P") || state == "53300" then Some(Problem.Unreachable)
+        else None
+    case _ => None
+
+  /**
+   * What one store learned about Postgres from its last failures, so that while the
+   * database is unreachable or read-only each request doesn't wait `connectionTimeout`
+   * for a connection, retry a write that will fail, or log the same stack trace.
+   *
+   * After a failure that says [[Problem.Unreachable]], queries fail at once with
+   * [[Skipped]] for `cooldown` (30 s); after [[Problem.ReadOnly]], writes do, and reads go
+   * on. The first query after the cooldown tries again. Changes are logged once:
+   * `Database unreachable` / `Database read-only` (WARN), `Database back` (INFO).
+   */
+  final class Health private (store: String, cooldown: Duration, state: Ref[Health.State]):
+    import Health.State
+
+    /** Whether a write would be sent now (callers skip work only worth doing if it's saved). */
+    def writable: UIO[Boolean] =
+      Clock.instant.flatMap(now => state.get.map(blocked(Access.Write, _, now).isEmpty))
+
+    def apply[A](access: Access)(query: Task[A]): Task[A] =
+      Clock.instant.flatMap: now =>
+        state.get.flatMap: current =>
+          blocked(access, current, now) match
+            case Some(reason) => ZIO.fail(Skipped(s"$store: $reason"))
+            case None         => query.tapBoth(failed(access, _), _ => succeeded(access))
+
+    private def blocked(access: Access, current: State, now: java.time.Instant): Option[String] = current match
+      case State.Unreachable(until) if now.isBefore(until)                         => Some("the database was unreachable a moment ago")
+      case State.ReadOnly(until) if access == Access.Write && now.isBefore(until) => Some("the database was read-only a moment ago")
+      case _                                                                       => None
+
+    private def failed(access: Access, t: Throwable): UIO[Unit] =
+      ZIO.foreachDiscard(problem(t)): found =>
+        Clock.instant.flatMap: now =>
+          val until = now.plus(cooldown).nn
+          val next  = if found == Problem.Unreachable then State.Unreachable(until) else State.ReadOnly(until)
+          state.getAndSet(next).flatMap: before =>
+            val logIt = before.problem != Some(found)
+            ZIO.logAnnotate(LogAnnotation("store", store), LogAnnotation("access", access.toString), LogAnnotation("cooldownS", cooldown.toSeconds.toString)):
+              ZIO.logWarning(if found == Problem.Unreachable then "Database unreachable" else "Database read-only")
+            .when(logIt).unit
+
+    // A read only shows the database is reachable; only a write shows it is writable again.
+    private def succeeded(access: Access): UIO[Unit] =
+      state.modify:
+        case State.Up                                       => (false, State.Up)
+        case s @ State.ReadOnly(_) if access == Access.Read => (false, s)
+        case _                                              => (true, State.Up)
+      .flatMap(back => ZIO.logAnnotate(LogAnnotation("store", store))(ZIO.logInfo("Database back")).when(back).unit)
+
+  object Health:
+    /** How long queries are skipped after a failure that says the database can't answer them. */
+    val cooldown: Duration = 30.seconds
+
+    enum State:
+      case Up
+      case Unreachable(until: java.time.Instant)
+      case ReadOnly(until: java.time.Instant)
+
+      def problem: Option[Problem] = this match
+        case Up             => None
+        case Unreachable(_) => Some(Problem.Unreachable)
+        case ReadOnly(_)    => Some(Problem.ReadOnly)
+
+    def make(store: String, cooldown: Duration = cooldown): UIO[Health] = Ref.make[State](State.Up).map(Health(store, cooldown, _))

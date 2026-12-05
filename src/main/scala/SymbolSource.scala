@@ -191,9 +191,17 @@ object SymbolSource:
   private def parts(gav: GroupArtifactVersion): (String, String, String) =
     (gav.groupId.toString, gav.artifactId.toString, gav.version.toString)
 
+  /** Queries that only read; the rest ("write", "touch") write. */
+  private val reads = Set("read", "lookup", "suggest")
+
+  /** Runs a query through the store's [[Db.Health]]. A failure is logged (unless it was
+   *  [[Db.Skipped]]) and becomes [[Unavailable]]. */
   private def db[A](gav: GroupArtifactVersion, what: String)(f: DataSource ?=> Task[A]): ZIO[SourceDocsStore, Unavailable, A] =
-    ZIO.serviceWithZIO[SourceDocsStore](store => f(using store.dataSource))
-      .tapErrorCause(cause => ZIO.logAnnotate(LogAnnotation("gav", gav.toString))(ZIO.logWarningCause(s"Symbol source $what failed", cause)))
+    val access = if reads.contains(what) then Db.Access.Read else Db.Access.Write
+    ZIO.serviceWithZIO[SourceDocsStore](store => store.health(access)(f(using store.dataSource)))
+      .tapErrorCause: cause =>
+        ZIO.logAnnotate(LogAnnotation("gav", gav.toString))(ZIO.logWarningCause(s"Symbol source $what failed", cause))
+          .unless(Db.skipped(cause))
       .mapError(e => Unavailable(gav, Option(e.getMessage).getOrElse(e.getClass.getSimpleName.nn)))
 
   /** How many definitions the current locator stored for the version, if it did. */
@@ -209,7 +217,11 @@ object SymbolSource:
   private def located(gav: GroupArtifactVersion): ZIO[Env, Extractor.JarError | Unavailable, Option[Int]] =
     stored(gav).flatMap:
       case Some(count) => ZIO.some(count)
-      case None        => locateShared(gav)
+      case None        =>
+        // Locating what can't be saved would parse the whole jar again on every request.
+        ZIO.serviceWithZIO[SourceDocsStore](_.health.writable).flatMap: writable =>
+          if writable then locateShared(gav)
+          else ZIO.fail(Unavailable(gav, "the database is read-only or unreachable"))
 
   private def locateShared(gav: GroupArtifactVersion): ZIO[Env, Extractor.JarError | Unavailable, Option[Int]] =
     for
@@ -318,6 +330,6 @@ object SymbolSource:
   val prune: ZIO[SourceDocsStore, Nothing, Unit] =
     val days = unusedFor.toDays.toInt
     ZIO.serviceWithZIO[SourceDocsStore](store =>
-      sql"delete from symbol_sources where accessed_at < now() - make_interval(days => $days)".zUpdate(using store.dataSource)
+      store.health(Db.Access.Write)(sql"delete from symbol_sources where accessed_at < now() - make_interval(days => $days)".zUpdate(using store.dataSource))
     ).catchAllCause(cause => ZIO.logWarningCause("Symbol sources prune failed", cause).as(0))
       .flatMap(versions => ZIO.logAnnotate(LogAnnotation("versions", versions.toString))(ZIO.logInfo("Symbol sources pruned")))

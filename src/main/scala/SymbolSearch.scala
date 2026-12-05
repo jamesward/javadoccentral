@@ -375,7 +375,8 @@ object SymbolSearch:
         _                         <- SymbolSearch.update(groupArtifactVersion, contents)
       yield ()
 
-    getContentsAndUpdateIndex
+    // Reading a jar's contents (or parsing its sources) is only worth it if the index can be written.
+    SymbolIndex.writable.flatMap(writable => if writable then getContentsAndUpdateIndex else ZIO.unit)
       .catchAllCause: cause =>
         // An SQL timeout keeps its stack trace, and the log says where indexing failed.
         val (logged, failedIn) = StateMachine.Failed.unwrap(cause)
