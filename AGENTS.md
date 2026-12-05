@@ -788,7 +788,12 @@ Balances latency, freshness, and load on repo1 (Nov 2026 design):
   listings. Metadata asks repo1 first; jars and POMs ask GCS first (one GET,
   `JarCache.mavenCentralDownloader`), and repo1 when GCS doesn't have them.
   **Only repo1's 404 is "not found"**: a GCS 404 while repo1 can't be asked is
-  the temporary `NotFoundOnFallback`. repo1 has a 20/s (burst 50) budget; over
+  the temporary `NotFoundOnFallback`. Since 0.20.0 a repo1 404 for metadata or
+  a listing is checked against GCS (file or bucket listing): Maven Central
+  never removes what it published, so a GCS copy proves repo1 wrong, is served,
+  and is logged at WARN (`Authoritative mirror said not found; a fallback has
+  it`). On 2026-12-04 repo1 answered 404 for every metadata path and listing
+  to GitHub Actions for ~15 minutes, failing CI. repo1 has a 20/s (burst 50) budget; over
   it, GCS answers what it can. Breakers trip on failure rate (50% over 30 s, ≥10
   calls), probe after 30 s, back off to 10 min; 5 s per-attempt timeout.
   `repo.maven.apache.org` is the same Cloudflare endpoint as repo1 (not used).

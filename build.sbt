@@ -119,7 +119,7 @@ libraryDependencies ++= {
 
 libraryDependencies ++= {
   if (useLocalSubprojects && zioMavenCentralDir.exists()) Seq.empty
-  else Seq("com.jamesward" %% "zio-mavencentral" % "0.19.0")
+  else Seq("com.jamesward" %% "zio-mavencentral" % "0.20.0")
 }
 
 // Used directly for bulkheads. Keep on the version zio-mavencentral is built
