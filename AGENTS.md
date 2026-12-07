@@ -683,6 +683,13 @@ so keep it free of this app's types. In short:
   unreachable` / `Database read-only` / `Database back`). Work only worth doing
   if it's saved checks `writable` first: sources aren't parsed (`JarBusy`),
   definitions aren't located (`SymbolSource.Unavailable`), indexing is skipped.
+  Failed queries go through `Db.logQueryFailure`: WARN while the database is
+  unreachable or read-only, ERROR for anything else (a bad query, data Postgres
+  refused), because heroku-ops counts a JSON line's `level` ERROR/FATAL and acts on
+  them. Keep that split when adding a store: transient conditions WARN, bugs ERROR.
+  JSON for `jsonb` goes through `Db.jsonWithoutNul` (drops NUL from the values):
+  stripping `\u0000` from encoded JSON text broke a doc comment that names
+  `'\u0000'` (kotlin-stdlib) into an invalid `\'` escape (`DbWritesSpec`).
   On the Dec 5 2026 essential-2 upgrade the rotated role was "not permitted to
   log in" for ~3 minutes after the dyno restarted: every query had waited 5 s.
 - `Db.connectionTimeout` (5 s) is how long a query waits for one of the 5 pool

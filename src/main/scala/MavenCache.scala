@@ -222,12 +222,12 @@ object MavenCache:
   // ---- Postgres ----
 
   /** Runs a query through the store's [[Db.Health]]: `read` is a read, everything else writes. A
-   *  failure is logged (unless it was [[Db.Skipped]]) and answers `fallback`. */
+   *  failure is logged ([[Db.logQueryFailure]]) and answers `fallback`. */
   private def withDb[A](what: String, fallback: => A)(f: DataSource ?=> Task[A]): ZIO[MavenCache, Nothing, A] =
     val access = if what == "read" then Db.Access.Read else Db.Access.Write
     ZIO.serviceWithZIO[MavenCache](cache => cache.health(access)(f(using cache.dataSource)))
       .catchAllCause: cause =>
-        (if Db.skipped(cause) then ZIO.unit else ZIO.logWarningCause(s"Maven cache $what failed", cause)).as(fallback)
+        Db.logQueryFailure(s"Maven cache $what failed", cause).as(fallback)
 
   private def age(at: OffsetDateTime): UIO[Duration] =
     Clock.instant.map(now => Duration.fromInterval(at.toInstant.nn, now))

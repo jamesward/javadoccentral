@@ -933,7 +933,7 @@ object Web:
   // fast with a retryable 503 rather than letting the request hit Heroku's
   // 30 s router timeout (H12).
   private def indexUnavailable(cause: Throwable): UIO[Response] =
-    ZIO.logWarningCause("Sitemap: symbol index unavailable", Cause.fail(cause)).as:
+    Db.logQueryFailure("Sitemap: symbol index unavailable", Cause.fail(cause)).as:
       Response(
         status  = Status.ServiceUnavailable,
         headers = Headers(Header.RetryAfter.ByDuration(60.seconds), Header.CacheControl.NoStore),

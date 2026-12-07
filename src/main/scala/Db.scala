@@ -78,6 +78,22 @@ object Db:
   val fromEnv: ZLayer[Any, Throwable, DataSource] =
     ZLayer.fromZIO(jdbcFromEnv).flatMap(env => dataSourceLayer(env.get, "javadocs", 5))
 
+  /**
+   * `value` as JSON for Postgres' `jsonb`, which can't hold NUL even escaped: NUL characters
+   * are dropped from every string and key. Not by editing the JSON text: a source comment
+   * that says `'\u0000'` is encoded `'\\u0000'`, and removing `\u0000` from that left an
+   * invalid `\'` escape, so the whole version failed to save (Dec 2026).
+   */
+  def jsonWithoutNul[A: zio.json.JsonEncoder](value: A): Either[String, String] =
+    import zio.json.*
+    import zio.json.ast.Json
+    def clean(json: Json): Json = json match
+      case Json.Str(s)       => Json.Str(s.replace("\u0000", ""))
+      case Json.Arr(items)   => Json.Arr(items.map(clean))
+      case Json.Obj(fields)  => Json.Obj(fields.map((k, v) => k.replace("\u0000", "") -> clean(v)))
+      case other             => other
+    value.toJsonAST.map(clean(_).toJson)
+
   /** Whether a query reads or writes: a read-only database still answers reads. */
   enum Access derives CanEqual:
     case Read, Write
@@ -88,6 +104,28 @@ object Db:
   /** Whether a failure is a [[Skipped]] query, which callers don't log again. */
   def skipped(cause: Cause[Throwable]): Boolean =
     cause.failureOption.exists(_.isInstanceOf[Skipped])
+
+  /** The throwables a cause failed or died with. */
+  private def throwables(cause: Cause[Any]): List[Throwable] =
+    (cause.failures ++ cause.defects).collect { case t: Throwable => t }
+
+  /** Whether `cause` comes from the database but says nothing about it being unreachable or
+   *  read-only: a bad query, data Postgres refused, a decoding error. Code to fix, not to wait out. */
+  def isQueryBug(cause: Cause[Any]): Boolean =
+    throwables(cause).exists(t => isSql(t) && problem(t).isEmpty)
+
+  private def isSql(t: Throwable | Null): Boolean =
+    Iterator.iterate(t)(e => if e == null then null else e.getCause).take(10).exists(_.isInstanceOf[java.sql.SQLException])
+
+  /**
+   * Logs a failed query, by what it means: nothing for a [[Skipped]] one (its store logged
+   * the state change); WARN while the database is unreachable or read-only, which passes; and
+   * ERROR for anything else, so that heroku-ops (which counts ERROR lines) reports it.
+   */
+  def logQueryFailure(message: => String, cause: Cause[Throwable]): UIO[Unit] =
+    if skipped(cause) then ZIO.unit
+    else if throwables(cause).exists(problem(_).isDefined) then ZIO.logWarningCause(message, cause)
+    else ZIO.logErrorCause(message, cause)
 
   /** What a failure says about the database. */
   enum Problem derives CanEqual:
@@ -108,6 +146,9 @@ object Db:
 
   private def classify(t: Throwable): Option[Problem] = t match
     case _: java.sql.SQLTransientConnectionException => Some(Problem.Unreachable)
+    // The pool was closed under a background query: the app is shutting down (a restart).
+    case sql: java.sql.SQLException if Option(sql.getMessage).exists(m => m.startsWith("HikariDataSource") && m.contains("has been closed")) =>
+      Some(Problem.Unreachable)
     case sql: java.sql.SQLException =>
       Option(sql.getSQLState).flatMap: state =>
         // 25006 read_only_sql_transaction; 42501 insufficient_privilege (writes revoked).

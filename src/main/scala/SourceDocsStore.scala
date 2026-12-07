@@ -163,14 +163,14 @@ object SourceDocsStore:
     !gav.toString.contains('\u0000')
 
   /** Runs a query through the store's [[Db.Health]]: `read` is a read, everything else writes. A
-   *  failure is logged (unless it was [[Db.Skipped]]) and answers `fallback`. */
+   *  failure is logged ([[Db.logQueryFailure]]) and answers `fallback`. */
   private def withDb[A](gav: GroupArtifactVersion, what: String, fallback: => A)(f: DataSource ?=> Task[A]): ZIO[SourceDocsStore, Nothing, A] =
     if !storable(gav) then ZIO.succeed(fallback)
     else
       val access = if what == "read" then Db.Access.Read else Db.Access.Write
       ZIO.serviceWithZIO[SourceDocsStore](store => store.health(access)(f(using store.dataSource)))
         .catchAllCause: cause =>
-          (if Db.skipped(cause) then ZIO.unit else ZIO.logWarningCause(s"Source docs $what failed", cause)).as(fallback)
+          ZIO.logAnnotate(LogAnnotation("gav", gav.toString))(Db.logQueryFailure(s"Source docs $what failed", cause)).as(fallback)
 
   private case class SummaryRow(id: String, fqn: String, kind: String, signature: String) derives DbCodec
   private case class DeclarationRow(fqn: String, kind: String, signature: String, path: String, line: Int, doc: Option[String], members: String) derives DbCodec
@@ -212,12 +212,11 @@ object SourceDocsStore:
   /** Replaces the version's declarations, in one transaction. */
   def save(gav: GroupArtifactVersion, declarations: List[Declaration]): ZIO[SourceDocsStore, Nothing, Unit] =
     val (g, a, v) = (gav.groupId.toString, gav.artifactId.toString, gav.version.toString)
-    // Postgres text can't hold NUL, even escaped in jsonb.
-    val json = declarations.map(d => JsonRow(SourceDocs.id(d), d.fqn, d.kind.toString, d.signature, d.path, d.line, d.doc, d.members))
-      .toJson.replace("\\u0000", "")
+    val rows = declarations.map(d => JsonRow(SourceDocs.id(d), d.fqn, d.kind.toString, d.signature, d.path, d.line, d.doc, d.members))
     withDb(gav, "write", ()):
       transaction("save source docs"):
         for
+          json <- ZIO.fromEither(Db.jsonWithoutNul(rows)).mapError(IllegalArgumentException(_))
           _ <- sql"delete from source_docs where group_id = $g and artifact_id = $a and version = $v".zUpdate
           _ <- sql"""insert into source_docs (group_id, artifact_id, version, parser_version, declarations)
                      values ($g, $a, $v, ${SourceDocs.parserVersion}, ${declarations.size})""".zUpdate
@@ -239,5 +238,5 @@ object SourceDocsStore:
     val days = unusedFor.toDays.toInt
     ZIO.serviceWithZIO[SourceDocsStore](store =>
       store.health(Db.Access.Write)(sql"delete from source_docs where accessed_at < now() - make_interval(days => $days)".zUpdate(using store.dataSource))
-    ).catchAllCause(cause => ZIO.logWarningCause("Source docs prune failed", cause).as(0))
+    ).catchAllCause(cause => Db.logQueryFailure("Source docs prune failed", cause).as(0))
       .flatMap(versions => ZIO.logAnnotate(LogAnnotation("versions", versions.toString))(ZIO.logInfo("Source docs pruned")))

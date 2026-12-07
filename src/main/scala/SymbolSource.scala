@@ -194,14 +194,13 @@ object SymbolSource:
   /** Queries that only read; the rest ("write", "touch") write. */
   private val reads = Set("read", "lookup", "suggest")
 
-  /** Runs a query through the store's [[Db.Health]]. A failure is logged (unless it was
-   *  [[Db.Skipped]]) and becomes [[Unavailable]]. */
+  /** Runs a query through the store's [[Db.Health]]. A failure is logged
+   *  ([[Db.logQueryFailure]]) and becomes [[Unavailable]]. */
   private def db[A](gav: GroupArtifactVersion, what: String)(f: DataSource ?=> Task[A]): ZIO[SourceDocsStore, Unavailable, A] =
     val access = if reads.contains(what) then Db.Access.Read else Db.Access.Write
     ZIO.serviceWithZIO[SourceDocsStore](store => store.health(access)(f(using store.dataSource)))
       .tapErrorCause: cause =>
-        ZIO.logAnnotate(LogAnnotation("gav", gav.toString))(ZIO.logWarningCause(s"Symbol source $what failed", cause))
-          .unless(Db.skipped(cause))
+        ZIO.logAnnotate(LogAnnotation("gav", gav.toString))(Db.logQueryFailure(s"Symbol source $what failed", cause))
       .mapError(e => Unavailable(gav, Option(e.getMessage).getOrElse(e.getClass.getSimpleName.nn)))
 
   /** How many definitions the current locator stored for the version, if it did. */
@@ -267,11 +266,11 @@ object SymbolSource:
   /** Replaces the version's definitions, in one transaction. */
   private def save(gav: GroupArtifactVersion, definitions: List[(String, Location)]): ZIO[SourceDocsStore, Unavailable, Unit] =
     val (g, a, v) = parts(gav)
-    // Postgres text can't hold NUL, even escaped in jsonb.
-    val json = definitions.map((path, l) => JsonRow(l.fqn, path, l.startLine, l.nameLine, l.endLine)).toJson.replace("\\u0000", "")
+    val rows = definitions.map((path, l) => JsonRow(l.fqn, path, l.startLine, l.nameLine, l.endLine))
     db(gav, "write"):
       transaction("save symbol sources"):
         for
+          json <- ZIO.fromEither(Db.jsonWithoutNul(rows)).mapError(IllegalArgumentException(_))
           _ <- sql"delete from symbol_sources where group_id = $g and artifact_id = $a and version = $v".zUpdate
           _ <- sql"""insert into symbol_sources (group_id, artifact_id, version, parser_version, definitions)
                      values ($g, $a, $v, ${SourceLocations.version}, ${definitions.size})""".zUpdate
@@ -331,5 +330,5 @@ object SymbolSource:
     val days = unusedFor.toDays.toInt
     ZIO.serviceWithZIO[SourceDocsStore](store =>
       store.health(Db.Access.Write)(sql"delete from symbol_sources where accessed_at < now() - make_interval(days => $days)".zUpdate(using store.dataSource))
-    ).catchAllCause(cause => ZIO.logWarningCause("Symbol sources prune failed", cause).as(0))
+    ).catchAllCause(cause => Db.logQueryFailure("Symbol sources prune failed", cause).as(0))
       .flatMap(versions => ZIO.logAnnotate(LogAnnotation("versions", versions.toString))(ZIO.logInfo("Symbol sources pruned")))

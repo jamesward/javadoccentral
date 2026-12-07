@@ -381,5 +381,8 @@ object SymbolSearch:
         // An SQL timeout keeps its stack trace, and the log says where indexing failed.
         val (logged, failedIn) = StateMachine.Failed.unwrap(cause)
         val annotations = Set(LogAnnotation("gav", groupArtifactVersion.toString)) ++ failedIn.map(LogAnnotation("failedIn", _))
-        ZIO.logAnnotate(annotations)(ZIO.logWarningCause("Index load failed", logged))
+        // A query bug is ERROR (heroku-ops reports it); a jar or an unavailable database, WARN.
+        ZIO.logAnnotate(annotations):
+          if Db.isQueryBug(logged) then ZIO.logErrorCause("Index load failed", logged)
+          else ZIO.logWarningCause("Index load failed", logged)
       .forkDaemon.unit
