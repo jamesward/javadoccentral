@@ -44,7 +44,8 @@ object MCP:
     version: Version,
     @description("Optional. Only return symbols whose fully-qualified name contains this text (case-insensitive; " +
       "several space-separated terms must all match), e.g. \"PolymorphicTypeValidator\" or \"judge Builder\". " +
-      "Omit to list every symbol.")
+      "When no symbol matches all of several terms, the symbols matching any of them are listed and `note` says " +
+      "so. Omit to list every symbol.")
     filter: Option[String] = None,
     @description("Optional, default false. When true, list every matching symbol in full. When false, a listing " +
       "too big to keep short comes without signatures, then as its types only (members left out), then as its " +
@@ -265,8 +266,10 @@ object MCP:
       "links, or pass `full: true` for everything. When a version publishes " +
       "no javadoc jar or an empty one, the Java, Scala and Kotlin types are read from " +
       "its sources jar instead (their `link`s start with `source-docs/`), so " +
-      "this still works. Only if this returns NotFoundError or an empty list " +
-      "(e.g. a Kotlin-only library without javadoc), fall back to " +
+      "this still works. A `filter` that matches nothing comes with a `note` " +
+      "saying so; try another filter. Only if this returns NotFoundError or " +
+      "an empty list without a `filter` (e.g. a Kotlin-only library without " +
+      "javadoc), fall back to " +
       "list_source_files. Works against the live Maven " +
       "Central catalog with no local install, build, or checkout required."
 

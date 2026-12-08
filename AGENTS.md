@@ -183,6 +183,14 @@ Evals of agents using this server (Spring AI agents on gpt-oss-120b, see the
   types' names (as many as fit), then each package with a count. `complete` is
   false and `note` says what was left out and how to get it (a `filter`
   naming a type, get_symbol_source, `full: true`).
+- **A `filter` of several names matched nothing**: an agent passed
+  `"ox.race ox.par ox.timeout"` meaning any of them, but terms must all match,
+  so it got `{"symbols":[],"complete":true}` with no hint and fell back to
+  reading sources (easyracer agent benchmark, scala-ox pro arm). Now, when no
+  symbol matches all of several terms, `Extractor.listing` lists the symbols
+  matching any of them, and `note` says so; a filter matching nothing at all
+  gets a `note` saying that. The REST endpoint (`filterContents`) still requires
+  every term.
 - **"Latest" was the last entry of `maven-metadata.xml`**, which is publish order,
   not version order, and included pre-releases (Netty resolved to 5.0.0.Alpha2).
   zio-mavencentral now sorts with Maven's `ComparableVersion` and `latest` skips

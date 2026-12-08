@@ -394,18 +394,24 @@ object Extractor:
   private val term = "\\S+".r
 
   def filterContents(contents: Set[Content], nameFilter: Option[String]): Set[Content] =
-    val terms: List[String] = nameFilter match
-      // An iterator of matches, not `split(...).toList`: this file imports zio-prelude's
-      // AllValuesAreNullable, under which an Array silently converts to a one-element
-      // Optional, so `array.toList` became List(array) and nothing ever matched.
-      case Some(text) => term.findAllIn(text.toLowerCase).toList
-      case None       => Nil
+    val terms = filterTerms(nameFilter)
     if terms.isEmpty then contents
     else contents.filter(content => matchesAll(content.fqn, terms))
+
+  private def filterTerms(nameFilter: Option[String]): List[String] = nameFilter match
+    // An iterator of matches, not `split(...).toList`: this file imports zio-prelude's
+    // AllValuesAreNullable, under which an Array silently converts to a one-element
+    // Optional, so `array.toList` became List(array) and nothing ever matched.
+    case Some(text) => term.findAllIn(text.toLowerCase).toList
+    case None       => Nil
 
   private def matchesAll(fqn: String, terms: List[String]): Boolean =
     val lower = fqn.toLowerCase.nn
     terms.forall(term => lower.contains(term))
+
+  private def matchesAny(fqn: String, terms: List[String]): Boolean =
+    val lower = fqn.toLowerCase.nn
+    terms.exists(term => lower.contains(term))
 
   @description("A library's documented symbols, possibly shortened to stay small: see `complete` and `note`.")
   case class SymbolListing(
@@ -415,8 +421,9 @@ object Extractor:
     @description("True when every matching symbol is listed in full. False when the listing was shortened: " +
       "`note` says what was left out and how to get it.")
     complete: Boolean,
-    @description("What was left out and how to get it (a narrower `filter`, `full: true`, or get_symbol_source); " +
-      "absent when the listing is complete.")
+    @description("What was left out and how to get it (a narrower `filter`, `full: true`, or get_symbol_source), " +
+      "and why a `filter` matched nothing or what it matched instead; absent when the listing is complete and " +
+      "the filter matched as given.")
     note: Option[String],
   ) derives Schema
 
@@ -456,9 +463,32 @@ object Extractor:
    * filter for: every symbol without its signature (so a filtered listing keeps its members), then
    * the types (members dropped), then each package with its types' names (as many as fit, top-level
    * types first), then each package with a count of its types.
+   *
+   * A filter's terms must all match, but agents often pass several names they want ("ox.race ox.par
+   * ox.timeout") and got an empty listing with no hint why. So when no symbol matches every one of
+   * several terms, the listing is of the symbols matching any of them, and `note` says so; when a
+   * filter matches nothing at all, `note` says that instead of returning a bare empty listing.
    */
   def listing(contents: Set[Content], filter: Option[String], full: Boolean, maxChars: Int = maxListingChars): SymbolListing =
-    val matching = filterContents(contents, filter).toList.sortBy(_.fqn)
+    val terms      = filterTerms(filter)
+    val allMatches = filterContents(contents, filter)
+    val anyMatches =
+      if allMatches.isEmpty && terms.size > 1 then contents.filter(c => matchesAny(c.fqn, terms)) else Set.empty[Content]
+    val quoted = terms.map(t => s"\"$t\"").mkString(", ")
+    val filterNote: Option[String] =
+      if terms.isEmpty || allMatches.nonEmpty then None
+      else if anyMatches.nonEmpty then Some(
+        s"No symbol's name contains all of $quoted (a filter's terms must all match), so these are the symbols " +
+          "matching any of them. To list one name's symbols, pass it alone as the `filter`.")
+      else Some(
+        s"No symbol's fully-qualified name contains ${if terms.size == 1 then quoted else s"any of $quoted"}. " +
+          "Try a shorter part of a class or member name, or omit `filter` to list every symbol.")
+    val shortenedListing = shorten(if anyMatches.nonEmpty then anyMatches else allMatches, filter, full, maxChars)
+    filterNote.fold(shortenedListing): n =>
+      shortenedListing.copy(note = Some(shortenedListing.note.fold(n)(m => s"$n $m")))
+
+  private def shorten(contents: Set[Content], filter: Option[String], full: Boolean, maxChars: Int): SymbolListing =
+    val matching = contents.toList.sortBy(_.fqn)
     val types    = matching.filterNot(isMember)
     val members  = matching.size - types.size
     def fits(cs: List[Content]) = chars(cs) <= maxChars

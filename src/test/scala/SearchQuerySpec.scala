@@ -103,6 +103,23 @@ object SearchQuerySpec extends ZIOSpecDefault:
         counts.note.exists(_.contains("how many types")),
       )
     ,
+    test("listing: a filter whose terms don't all match lists any term's matches, and an empty one says so"):
+      val all = Set(content("ox.raceSuccess"), content("ox.raceEither"), content("ox.timeout"), content("ox.par"), content("ox.supervised"))
+      val any     = Extractor.listing(all, Some("ox.race ox.par ox.timeout"), full = false)
+      val both    = Extractor.listing(all, Some("ox race"), full = false)
+      val none    = Extractor.listing(all, Some("NoSuchType"), full = false)
+      val noneOf  = Extractor.listing(all, Some("foo bar"), full = false)
+      val unknown = Extractor.listing(all, None, full = false)
+      assertTrue(
+        any.symbols.map(_.fqn) == List("ox.par", "ox.raceEither", "ox.raceSuccess", "ox.timeout"), any.complete,
+        any.note.exists(n => n.contains("all of \"ox.race\", \"ox.par\", \"ox.timeout\"") && n.contains("any of them")),
+        // terms that all match somewhere keep requiring every term, without a note
+        both.symbols.map(_.fqn) == List("ox.raceEither", "ox.raceSuccess"), both.note.isEmpty,
+        none.symbols.isEmpty, none.note.exists(_.contains("contains \"nosuchtype\"")),
+        noneOf.symbols.isEmpty, noneOf.note.exists(_.contains("any of \"foo\", \"bar\"")),
+        unknown.note.isEmpty,
+      )
+    ,
     test("a type's package is its leading lower-case segments"):
       assertTrue(
         Extractor.packageOf("kyo.HttpClient") == "kyo",
