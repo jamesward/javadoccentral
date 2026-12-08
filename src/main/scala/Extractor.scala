@@ -407,6 +407,113 @@ object Extractor:
     val lower = fqn.toLowerCase.nn
     terms.forall(term => lower.contains(term))
 
+  @description("A library's documented symbols, possibly shortened to stay small: see `complete` and `note`.")
+  case class SymbolListing(
+    @description("The listed symbols, sorted by fully-qualified name. When the listing is shortened, these are " +
+      "only the types, or one entry per package (kind \"package\") whose `type` names its types or counts them.")
+    symbols: List[Content],
+    @description("True when every matching symbol is listed in full. False when the listing was shortened: " +
+      "`note` says what was left out and how to get it.")
+    complete: Boolean,
+    @description("What was left out and how to get it (a narrower `filter`, `full: true`, or get_symbol_source); " +
+      "absent when the listing is complete.")
+    note: Option[String],
+  ) derives Schema
+
+  /** Unless `full`, a listing stays under about this many characters, like a `get_symbol_source`
+   *  answer ([[SymbolSource.maxChars]]): agents' tool output limits are around 30,000. */
+  val maxListingChars: Int = 20000
+
+  // Kinds of members (Scaladoc, Dokka, and the sources fallback's `SourceDocs.Kind`); any other kind,
+  // including the empty kind of a javadoc jar's class list, is a type.
+  private val memberKinds: Set[String] =
+    Set("def", "fun", "val", "var", "given", "method", "constructor", "field", "enumconstant", "static")
+
+  private def isMember(content: Content): Boolean = memberKinds.contains(content.kind)
+
+  private val contentJson = zio.schema.codec.JsonCodec.jsonEncoder(summon[Schema[Content]])
+
+  private def chars(contents: List[Content]): Int =
+    contents.foldLeft(2)((n, c) => n + contentJson.encodeJson(c, None).length + 1)
+
+  // Name segments as an iterator of matches, not `split(...).toList`: see `filterContents` on
+  // AllValuesAreNullable.
+  private val segment = "[^.]+".r
+
+  /** The package of a type: its leading lower-case segments (`kyo.HttpClient.Config` is in `kyo`). */
+  def packageOf(fqn: String): String =
+    val segments = segment.findAllIn(fqn).toList
+    val pkg      = segments.takeWhile(s => s.headOption.exists(_.isLower))
+    (if pkg.size == segments.size then segments.dropRight(1) else pkg).mkString(".")
+
+  private def packageEntry(pkg: String, detail: String) = Content("", false, pkg, detail, "package", "")
+
+  /**
+   * The symbols `filter` matches, as a listing that stays under [[maxListingChars]] unless `full`.
+   * A big library (zio-http lists 5,280 symbols, about 1.1 MB; kyo-http 768, 163 KB) overflowed
+   * agents' tool output, and an agent that got a file to page through instead gave up on the server.
+   * So a listing too big to send whole gets shorter in steps, keeping what helps find a symbol to
+   * filter for: every symbol without its signature (so a filtered listing keeps its members), then
+   * the types (members dropped), then each package with its types' names (as many as fit, top-level
+   * types first), then each package with a count of its types.
+   */
+  def listing(contents: Set[Content], filter: Option[String], full: Boolean, maxChars: Int = maxListingChars): SymbolListing =
+    val matching = filterContents(contents, filter).toList.sortBy(_.fqn)
+    val types    = matching.filterNot(isMember)
+    val members  = matching.size - types.size
+    def fits(cs: List[Content]) = chars(cs) <= maxChars
+    val size     = f"about ${chars(matching)}%,d characters"
+    val example  = types.find(_.kind != "package").flatMap(t => segment.findAllIn(t.fqn).toList.lastOption).getOrElse("a type name")
+    val narrower = if filter.exists(_.trim.nonEmpty) then "a narrower `filter` (add a term)" else "a `filter`"
+    val how      =
+      s"Pass $narrower naming what you are looking for (e.g. \"$example\") to list it with its members, read a " +
+        "definition with get_symbol_source, or pass `full: true` to get everything."
+    val shortened = s"Shortened to stay small: ${matching.size} symbols match ($size)."
+    lazy val byPackage =
+      types.filter(_.kind != "package").groupBy(t => packageOf(t.fqn)).toList.sortBy(_._1)
+    // A package's type names, once each (a class and its companion object share one), top-level types
+    // first (`Body` before `Body.Builder`).
+    def names(pkg: String, ts: List[Content]) =
+      ts.map(_.fqn.stripPrefix(pkg).stripPrefix(".")).distinct.sortBy(n => (n.count(_ == '.'), n))
+    lazy val named = byPackage.map((pkg, ts) => packageEntry(pkg, names(pkg, ts).mkString(", ")))
+    // When they don't all fit, each package gets an equal share of the room for its names.
+    lazy val share = (maxChars - chars(byPackage.map((pkg, _) => packageEntry(pkg, "")))) / byPackage.size.max(1)
+    // Each package keeps the names that fit its share; None when some package can't keep any.
+    lazy val namedCut: Option[List[Content]] =
+      val cut = byPackage.map: (pkg, ts) =>
+        val all  = names(pkg, ts)
+        val kept = all.foldLeft(Vector.empty[String])((k, n) => if (k :+ n).mkString(", ").length <= share - 30 then k :+ n else k)
+        (pkg, all, kept)
+      Option.when(cut.forall(_._3.nonEmpty)):
+        cut.map: (pkg, all, kept) =>
+          packageEntry(pkg, if kept.size == all.size then kept.mkString(", ") else s"${kept.mkString(", ")}, … and ${all.size - kept.size} more")
+    lazy val counted = byPackage.map((pkg, ts) => packageEntry(pkg, if ts.size == 1 then "1 type" else s"${ts.size} types"))
+    lazy val unsigned = matching.map(_.copy(`type` = "", extra = ""))
+    if full || fits(matching) then SymbolListing(matching, complete = true, note = None)
+    else if fits(unsigned) then
+      SymbolListing(unsigned, complete = false, note = Some(
+        s"$shortened Listed: every one of them, with its link, but without its signature. Read a definition's " +
+          "signature and source with get_symbol_source, or pass `full: true` to get the signatures."))
+    else if fits(types) then
+      SymbolListing(types, complete = false, note = Some(
+        s"$shortened Listed: the ${types.size} types, with their links and signatures; their $members members " +
+          s"(defs, vals, methods, fields) are left out. $how"))
+    else if fits(named) then
+      SymbolListing(named, complete = false, note = Some(
+        s"$shortened Listed: one entry per package (${named.size}), whose `type` names the package's types; " +
+          s"links, signatures and members are left out. $how"))
+    else if namedCut.exists(fits) then
+      val cut = namedCut.getOrElse(Nil)
+      SymbolListing(cut, complete = false, note = Some(
+        s"$shortened Listed: one entry per package (${cut.size}), whose `type` names some of the package's " +
+          s"${types.size} types (top-level types first); links, signatures and members are left out. $how"))
+    else
+      val shown = counted.foldLeft(Vector.empty[Content])((kept, p) => if fits((kept :+ p).toList) then kept :+ p else kept)
+      val cut   = if shown.size < counted.size then s" (the first ${shown.size} of ${counted.size})" else ""
+      SymbolListing(shown.toList, complete = false, note = Some(
+        s"$shortened Listed: the packages$cut, each with how many types it has; type names, links and members " +
+          s"are left out. Pass a `filter` with a package or type name to list its types, or `full: true` to get everything."))
+
   /** `startLine` / `endLine` that select no line of a file with `totalLines` lines. */
   case class LineRangeError(path: String, totalLines: Int, startLine: Option[Int], endLine: Option[Int]) derives CanEqual
 

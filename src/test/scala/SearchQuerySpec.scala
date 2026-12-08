@@ -66,6 +66,52 @@ object SearchQuerySpec extends ZIOSpecDefault:
         Extractor.filterContents(all, Some("NoSuchType")).isEmpty,
       )
     ,
+    test("listing: whole when small or `full`, else shorter in steps, saying what was left out"):
+      def sym(fqn: String, kind: String, signature: String = "") =
+        Extractor.Content(fqn.replace('.', '/') + ".html", false, fqn, signature, kind, "")
+      val sig    = "x" * 200
+      // 30 types in 3 packages, each with 20 members whose signatures are long
+      val types  = for p <- List("a.one", "a.two", "b"); t <- 1 to 10 yield sym(s"$p.T$t", if t % 2 == 0 then "trait" else "class", "T")
+      val all    = (types ++ types.flatMap(t => (1 to 20).map(m => sym(s"${t.fqn}.m$m", "def", sig)))).toSet
+      val budget = 20000
+      val whole     = Extractor.listing(all, None, full = true, budget)
+      val small     = Extractor.listing(all, Some("a.one.T1.m1"), full = false, budget)
+      val unsigned  = Extractor.listing(all, Some("a.one"), full = false, 30000)
+      val typesOnly = Extractor.listing(all, None, full = false, budget)
+      val packages  = Extractor.listing(all, None, full = false, 2000)
+      val cut       = Extractor.listing(all, None, full = false, 350)
+      val counts    = Extractor.listing(all, None, full = false, 300)
+      assertTrue(
+        whole.complete, whole.note.isEmpty, whole.symbols.size == all.size, whole.symbols.map(_.fqn) == whole.symbols.map(_.fqn).sorted,
+        // a filter that leaves little is listed whole, with signatures
+        small.complete, small.symbols.map(_.fqn) == List("a.one.T1.m1", "a.one.T1.m10", "a.one.T1.m11", "a.one.T1.m12",
+          "a.one.T1.m13", "a.one.T1.m14", "a.one.T1.m15", "a.one.T1.m16", "a.one.T1.m17", "a.one.T1.m18", "a.one.T1.m19"),
+        small.symbols.forall(_.`type` == sig),
+        // too big with signatures: every symbol, members too, without signatures
+        !unsigned.complete, unsigned.symbols.size == 10 + 200, unsigned.symbols.forall(_.`type`.isEmpty),
+        unsigned.note.exists(_.contains("without its signature")),
+        // too big even without signatures: the types only
+        !typesOnly.complete, typesOnly.symbols.size == 30, typesOnly.symbols.forall(_.kind != "def"),
+        typesOnly.note.exists(n => n.contains("600 members") && n.contains("`filter`") && n.contains("`full: true`")),
+        // then a package per entry, naming its types, top-level first, once each
+        !packages.complete, packages.symbols.map(_.fqn) == List("a.one", "a.two", "b"), packages.symbols.forall(_.kind == "package"),
+        packages.symbols.head.`type`.startsWith("T1, T10, T2"),
+        // then as many of each package's type names as fit
+        !cut.complete, cut.symbols.size == 3, cut.symbols.forall(_.`type`.contains("more")),
+        // then a count of each package's types
+        !counts.complete, counts.symbols.map(_.`type`).forall(_ == "10 types"),
+        counts.note.exists(_.contains("how many types")),
+      )
+    ,
+    test("a type's package is its leading lower-case segments"):
+      assertTrue(
+        Extractor.packageOf("kyo.HttpClient") == "kyo",
+        Extractor.packageOf("kyo.HttpClient.Config") == "kyo",
+        Extractor.packageOf("zio.http.codec.HttpCodec") == "zio.http.codec",
+        Extractor.packageOf("tools.jackson.databind") == "tools.jackson",
+        Extractor.packageOf("Top") == "",
+      )
+    ,
     test("selectLines narrows a source file to numbered lines by range and/or grep"):
       val text = "package a\n\nclass Foo:\n  def apply(x: Int) = x\n  def bar = 1\n"
       def select(start: Option[Int] = None, end: Option[Int] = None, grep: Option[String] = None) =

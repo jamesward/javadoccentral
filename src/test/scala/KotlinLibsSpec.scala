@@ -346,7 +346,7 @@ object KotlinLibsSpec extends ZIOSpecDefault:
         results        <- withMcpClient(port): client =>
           (
             callTool(client, "get_latest_version", java.util.Map.of[String, Object]("groupId", lib.gav.groupId.toString, "artifactId", lib.gav.artifactId.toString)),
-            callTool(client, "list_javadoc_symbols", gavArgs(lib)),
+            callTool(client, "list_javadoc_symbols", gavArgs(lib, "full" -> java.lang.Boolean.TRUE)),
             callTool(client, "get_javadoc_index", gavArgs(lib)),
             callTool(client, "list_source_files", gavArgs(lib)),
             callTool(client, "get_source_file", gavArgs(lib, "link" -> lib.sourceFile, "grep" -> lib.declaration)),

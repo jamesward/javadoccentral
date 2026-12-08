@@ -46,6 +46,10 @@ object MCP:
       "several space-separated terms must all match), e.g. \"PolymorphicTypeValidator\" or \"judge Builder\". " +
       "Omit to list every symbol.")
     filter: Option[String] = None,
+    @description("Optional, default false. When true, list every matching symbol in full. When false, a listing " +
+      "too big to keep short comes without signatures, then as its types only (members left out), then as its " +
+      "packages with their types' names; `note` says what was left out.")
+    full: Option[Boolean] = None,
   ) derives Schema:
     def gav: GroupArtifactVersion = GroupArtifactVersion(groupId, artifactId, version)
 
@@ -253,8 +257,12 @@ object MCP:
       "the API by name without reading code. Prefer this over " +
       "list_source_files whenever you only need class/type names. Pass " +
       "`filter` (e.g. a class name) to get only the matching entries: large " +
-      "libraries list hundreds of symbols, so filtering saves a lot of " +
-      "context when you are looking for one type. When a version publishes " +
+      "libraries list thousands of symbols. A listing that would be too big " +
+      "is shortened (`complete` is false and `note` says what was left out): " +
+      "first without signatures, then to the types only, without their " +
+      "members, then to its packages with the names of their types. Then call again with a " +
+      "`filter` naming the type you want to see it with its members and " +
+      "links, or pass `full: true` for everything. When a version publishes " +
       "no javadoc jar or an empty one, the Java, Scala and Kotlin types are read from " +
       "its sources jar instead (their `link`s start with `source-docs/`), so " +
       "this still works. Only if this returns NotFoundError or an empty list " +
@@ -382,7 +390,8 @@ object MCP:
     .handle: (input: JavadocSymbolsQuery) =>
       logMcp("list_javadoc_symbols", input.toString):
         ZIO.scoped:
-          SymbolSearch.indexJavadocContents(input.gav) *> ApiDocs.contents(input.gav).map(Extractor.filterContents(_, input.filter))
+          SymbolSearch.indexJavadocContents(input.gav) *>
+            ApiDocs.contents(input.gav).map(Extractor.listing(_, input.filter, input.full.getOrElse(false)))
       .mapError(ErrorMessages.jar(ErrorMessages.Jar.Javadoc))
 
   val getJavadocSymbolTool = McpTool("get_javadoc_symbol")

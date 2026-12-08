@@ -143,9 +143,11 @@ derived from the return type's `zio-schema` `Schema` by `zio-http-mcp`'s
   is nested under a single `result` property. The MCP spec requires
   `outputSchema` to be `{"type":"object"}` and `structuredContent` to be a JSON
   object, so `search_artifacts` / `symbol_to_artifact` (`Set[GroupArtifact]`),
-  `list_source_files` (`Set[SourceFile]`: `link` + `sizeBytes`),
-  `list_javadoc_symbols` (`Set[Content]`) and `get_latest_version` (`Version`)
-  all return `{"result": …}`.
+  `list_source_files` (`Set[SourceFile]`: `link` + `sizeBytes`) and
+  `get_latest_version` (`Version`) all return `{"result": …}`.
+  `list_javadoc_symbols` returns `Extractor.SymbolListing` (an object:
+  `symbols`, `complete`, `note`); the REST endpoint still returns the plain
+  `Set[Content]`.
 - `JsonSchemaGen` auto-generates a `description` for collection schemas from the
   collection kind + element type (e.g. `Set[Foo]` → "a set of Foo") and emits a
   `description` from any `zio-schema` `@description` annotation on records/fields.
@@ -170,7 +172,17 @@ Evals of agents using this server (Spring AI agents on gpt-oss-120b, see the
   index and fell through to AI search. Symbol matching is now case-insensitive
   throughout (see "Symbol index (Postgres)").
 - **`list_javadoc_symbols` on a big library** (jackson-databind lists hundreds of
-  classes) blew agents' context budgets. It takes an optional `filter`.
+  classes) blew agents' context budgets. It takes an optional `filter`. Agents
+  still called it without one: unfiltered, kyo-http's listing was 163 KB and
+  zio-http's 1.1 MB, Claude Code saved the result to a file to be paged
+  through, and the agent gave up on the server and grepped sources jars it
+  downloaded itself (the easyracer agent benchmark, scala-kyo pro arm). So
+  unless `full: true`, `Extractor.listing` keeps a listing under
+  `maxListingChars` (20,000, like `get_symbol_source`) by shortening it in
+  steps: without signatures, then the types only, then each package with its
+  types' names (as many as fit), then each package with a count. `complete` is
+  false and `note` says what was left out and how to get it (a `filter`
+  naming a type, get_symbol_source, `full: true`).
 - **"Latest" was the last entry of `maven-metadata.xml`**, which is publish order,
   not version order, and included pre-releases (Netty resolved to 5.0.0.Alpha2).
   zio-mavencentral now sorts with Maven's `ComparableVersion` and `latest` skips

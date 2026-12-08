@@ -69,7 +69,7 @@ object McpSpec extends ZIOSpecDefault:
       for
         port   <- Server.install(Web.appWithMiddleware)
         result <- withClient(port): client =>
-          val contentList = resultText(callTool(client, "list_javadoc_symbols", java.util.Map.of("groupId", gid, "artifactId", aid, "version", ver)))
+          val contentList = resultText(callTool(client, "list_javadoc_symbols", java.util.Map.of[String, Object]("groupId", gid, "artifactId", aid, "version", ver, "full", java.lang.Boolean.TRUE)))
           val linkPattern = """"link"\s*:\s*"([^"]+)"""".r
           val link = linkPattern.findFirstMatchIn(contentList).get.group(1)
           callTool(client, "get_javadoc_symbol", java.util.Map.of("groupId", gid, "artifactId", aid, "version", ver, "link", link))
@@ -304,7 +304,7 @@ object McpSpec extends ZIOSpecDefault:
           port   <- Server.install(Web.appWithMiddleware)
           tools  <- withClient(port)(_.listTools().tools())
           (all, filtered) <- withClient(port): client =>
-            val base = java.util.Map.of[String, Object]("groupId", scalaGroupId, "artifactId", scalaArtifactId, "version", scalaVersion)
+            val base = java.util.Map.of[String, Object]("groupId", scalaGroupId, "artifactId", scalaArtifactId, "version", scalaVersion, "full", java.lang.Boolean.TRUE)
             val withFilter = java.util.Map.of[String, Object]("groupId", scalaGroupId, "artifactId", scalaArtifactId, "version", scalaVersion, "filter", "zlayer")
             (callTool(client, "list_javadoc_symbols", base), callTool(client, "list_javadoc_symbols", withFilter))
         yield
@@ -320,6 +320,28 @@ object McpSpec extends ZIOSpecDefault:
             filteredFqns.nonEmpty,
             filteredFqns.size < allFqns.size,
             filteredFqns.forall(_.toLowerCase.contains("zlayer")),
+          )
+      @@ MavenCentralRetry.aspect
+      ,
+
+      // --- list_javadoc_symbols: a big listing is shortened, and says so ---
+      test("list_javadoc_symbols shortens a big listing and says how to get the rest"):
+        for
+          port   <- Server.install(Web.appWithMiddleware)
+          (short, full) <- withClient(port): client =>
+            val base = java.util.Map.of[String, Object]("groupId", scalaGroupId, "artifactId", scalaArtifactId, "version", scalaVersion)
+            val all  = java.util.Map.of[String, Object]("groupId", scalaGroupId, "artifactId", scalaArtifactId, "version", scalaVersion, "full", java.lang.Boolean.TRUE)
+            (callTool(client, "list_javadoc_symbols", base), callTool(client, "list_javadoc_symbols", all))
+        yield
+          val shortText = resultText(short)
+          val fullText  = resultText(full)
+          assertNotError(short) && assertNotError(full) && assertTrue(
+            shortText.length <= Extractor.maxListingChars + 1000,
+            shortText.contains("\"complete\":false"),
+            shortText.contains("`filter`"),
+            shortText.contains("`full: true`"),
+            fullText.contains("\"complete\":true"),
+            fullText.length > shortText.length * 5,
           )
       @@ MavenCentralRetry.aspect
       ,
