@@ -58,7 +58,7 @@ scalaVersion := "3.10.1"
 
 // SkillsJars
 skillsJarsOutputDir := Some(file(".kiro/skills"))
-libraryDependencies += "com.jamesward" % "skills" % "0.0.30" % Skills
+libraryDependencies += "com.jamesward" % "skills" % "0.0.31" % Skills
 
 libraryDependencies ++= Seq(
   "dev.zio" %% "zio"                   % zioVersion,
@@ -76,7 +76,7 @@ libraryDependencies ++= Seq(
 
   // Symbol index: Postgres (pg_trgm) via magnum, schema managed by Flyway
   // (`bin/flyway-migrate` runs in Heroku's release phase, see Procfile).
-  "dev.cheleb"      %% "zio-magnum"                 % "4.2.0",
+  "dev.cheleb"      %% "zio-magnum"                 % "4.2.1",
   "com.augustnagro" %% "magnumpg"                   % "2.0.0",
   "com.zaxxer"       % "HikariCP"                   % "7.1.0",
   "org.flywaydb"     % "flyway-core"                % flywayVersion,
@@ -91,7 +91,7 @@ libraryDependencies ++= Seq(
   // (`SourceDocs`). Parsers only: neither compiles, resolves or runs the code.
   "com.github.javaparser" % "javaparser-core" % "3.28.2",
   // Kotlin: the compiler's own parser (PSI), parse-only (`KotlinSource`).
-  "org.jetbrains.kotlin" % "kotlin-compiler-embeddable" % "2.4.21",
+  "org.jetbrains.kotlin" % "kotlin-compiler-embeddable" % "2.5.0",
   // Renders their stored markdown on the browse pages (`SourceDocsPages`), HTML escaped.
   "org.commonmark" % "commonmark" % "0.33.0",
   "org.scalameta" %% "scalameta" % "4.17.4",
@@ -105,7 +105,7 @@ libraryDependencies ++= Seq(
 )
 
 libraryDependencies ++= Seq(
-  "com.jamesward" %% "zio-http-mcp"     % "0.16.1",
+  "com.jamesward" %% "zio-http-mcp"     % "0.16.2",
   "com.jamesward" %% "zio-mavencentral" % "0.20.0",
 )
 
