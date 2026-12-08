@@ -6,3 +6,6 @@
 /.kiro/settings/lsp.json
 /.kiro/skills/
 /.kiro/agents/
+
+# sibling checkouts used from source (sbt-local-deps): a developer's own, never committed
+/.local-deps

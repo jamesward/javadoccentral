@@ -40,8 +40,9 @@ This is a **server** project (Heroku). Build plugins: sbt-native-packager
   needs Docker): `./sbta ~Test/runReload` (auto-reload) or `./sbta Test/run`.
   `Test / mainClass` is `AppTest`; `Compile / mainClass` is `App`. Set `PORT`
   to override the default 8080 (after `./sbta shutdown`, since the daemon
-  captures the environment). Add `-Dlocal` to use sibling checkouts of
-  `zio-http-mcp`, `zio-mavencentral`, `zio-http-guard`.
+  captures the environment). To use sibling checkouts of `zio-http-mcp`,
+  `zio-mavencentral` or `zio-http-guard`, list them (`../zio-http-mcp`, ...) in the
+  gitignored `.local-deps` (sbt-local-deps).
 - Prod-config server: `./sbta ~runReload` (needs `DATABASE_URL`, migrated with
   `./sbta "runMain FlywayMigrate"`, and
   `INFERENCE_URL` / `INFERENCE_KEY` / `INFERENCE_MODEL_ID`).
@@ -158,7 +159,7 @@ derived from the return type's `zio-schema` `Schema` by `zio-http-mcp`'s
 This logic lives in `zio-http-mcp` (`McpOutput`, `JsonSchemaGen`), so shipping it
 to production requires **publishing a new `zio-http-mcp` and bumping the version
 pin in `build.sbt`** — production builds resolve the published artifact, not the
-local `../zio-http-mcp` subproject (which is only used under `-Dlocal`).
+local `../zio-http-mcp` checkout (which is only used when `.local-deps` lists it).
 
 ## Lessons from agent evals
 
@@ -886,7 +887,7 @@ javadoccentral routes:
   resources. In particular, preserve root `/.well-known` endpoints and avoid
   treating group IDs such as `com.php` or classes such as `Environment.html`,
   `Dockerfile.html`, and `Actuator.html` as probes.
-- Validate guard changes here with `./sbta -Dlocal ...`. Production still uses
+- Validate guard changes here with `../zio-http-guard` in `.local-deps`. Production still uses
   the published `zio-http-guard` version pinned in `build.sbt`, so deployment
   requires publishing the library and bumping that pin.
 
