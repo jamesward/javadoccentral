@@ -1,5 +1,6 @@
 import com.jamesward.zio_mavencentral.MavenCentral.Version
 import zio.test.*
+import zio.*
 
 /**
  * Pure (no database, no network) tests for the query handling behind
@@ -146,4 +147,17 @@ object SearchQuerySpec extends ZIOSpecDefault:
         select(Some(4), Some(2)).isLeft,
         select(start = Some(0)).isLeft,
       )
+    ,
+    test("selectLines stops a grep that backtracks without end, and refuses an overlong one"):
+      // `(.*.){10}#` on an ordinary line ran for over 40 s, on a thread nothing could interrupt.
+      val text = (1 to 50).map(i => s"  public static final String CONSTANT_$i = \"some value of a constant\";").mkString("\n")
+      for
+        (took, slow) <- ZIO.succeed(Extractor.selectLines("a/Foo.java", text, None, None, Some("(.*.){10}#"))).timed
+        long          = Extractor.selectLines("a/Foo.java", text, None, None, Some("a" * (Extractor.maxGrepChars + 1)))
+      yield assertTrue(
+        slow == Left(Extractor.GrepError("a/Foo.java", "(.*.){10}#", tooLong = false)),
+        took < Extractor.grepBudget + 2.seconds,
+        long == Left(Extractor.GrepError("a/Foo.java", "a" * (Extractor.maxGrepChars + 1), tooLong = true)),
+      )
+    @@ TestAspect.withLiveClock
   )

@@ -23,7 +23,7 @@ object IndexingSpec extends ZIOSpecDefault:
   private def candidate(v: String, fqns: String*) = Indexing.Candidate(gav(v), fqns.map(content).toSet)
 
   private val guardLayer: ULayer[SymbolSearch.SymbolSearchGuard] =
-    ZLayer(ConcurrentMap.empty[GroupArtifact, Unit].map(SymbolSearch.SymbolSearchGuard(_)))
+    ZLayer(SymbolSearch.SymbolSearchGuard.make())
 
   override def spec = suite("SymbolSearch.Indexing")(
 

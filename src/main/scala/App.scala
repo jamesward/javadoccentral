@@ -92,9 +92,9 @@ object App extends ZIOAppDefault:
         mavenCache <- ZIO.service[MavenCache]
       yield new Extractor.SourcesCache(cache, misses, missing = Some(Extractor.MissingJars(mavenCache, "sources")))
 
+  /** A malformed `AI_SEARCH_*` config var stops startup. */
   val symbolSearchGuardLayer: ZLayer[Any, Nothing, SymbolSearch.SymbolSearchGuard] =
-    ZLayer.fromZIO:
-      ConcurrentMap.empty[MavenCentral.GroupArtifact, Unit].map(SymbolSearch.SymbolSearchGuard(_))
+    SymbolSearch.SymbolSearchGuard.layer.orDie
 
   private def dirSize(dir: java.io.File): Long =
     val path = dir.toPath.nn

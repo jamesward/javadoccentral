@@ -40,9 +40,16 @@ object SymbolIndex:
   def escapeLike(text: String): String =
     text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-  /** `%a%b%` for the query `a b`: every whitespace-separated part, in order, anywhere in the name. */
+  /** Parts shorter than this have no trigram, so the trigram index can't narrow them down. */
+  private val minPartLength = 3
+
+  /**
+   * `%abc%def%` for the query `abc def`: every whitespace-separated part, in order, anywhere in
+   * the name. Parts under 3 characters are left out, and a query with no longer part matches
+   * nothing: `%q%z%x%` has no trigram, so Postgres scanned the whole `symbol` table for it.
+   */
   def containsPattern(query: String): Option[String] =
-    val parts = "\\S+".r.findAllIn(query).toList
+    val parts = "\\S+".r.findAllIn(query).toList.filter(_.length >= minPartLength)
     Option.when(parts.nonEmpty)(parts.map(escapeLike).mkString("%", "%", "%"))
 
   private def withDataSource[A](f: DataSource ?=> Task[A]): ZIO[SymbolIndex, Throwable, A] =
@@ -70,6 +77,8 @@ object SymbolIndex:
     val groupId = gav.groupId.toString
     val artifactId = gav.artifactId.toString
     val version = gav.version.toString
+    // A bulk write: past `Db.statementTimeout` (see there).
+    sql"set local statement_timeout = '120s'".zUpdate *>
     // Row lock: concurrent replaces of one artifact (two dynos, or the backfill) serialize here.
     sql"""select indexed_version from artifact
           where group_id = $groupId and artifact_id = $artifactId for update"""

@@ -125,32 +125,81 @@ object SourceDocsStore:
     summaries(gav).flatMap:
       case Some(stored) => ZIO.some(stored)
       case None =>
-        sources(gav).flatMap:
-          case None => ZIO.none
-          case Some(files) =>
+        readSources(gav, SourceDocs.maxDeclarations * 4)(SourceDocs.parseFiles).timed.flatMap:
+          case (_, None) => ZIO.none
+          case (took, Some(read)) =>
+            val declarations = SourceDocs.distinct(read.items.toList)
             for
-              (took, declarations) <- ZIO.succeedBlocking(SourceDocs.parseAll(files)).timed
-              _                    <- ZIO.logAnnotate(
-                                        LogAnnotation("gav", gav.toString),
-                                        LogAnnotation("files", files.size.toString),
-                                        LogAnnotation("declarations", declarations.size.toString),
-                                        LogAnnotation("durationMs", took.toMillis.toString),
-                                      )(ZIO.logInfo("Sources parsed"))
-              _                    <- save(gav, declarations)
+              _ <- ZIO.logAnnotate(
+                     LogAnnotation("gav", gav.toString),
+                     LogAnnotation("files", read.files.toString),
+                     LogAnnotation("declarations", declarations.size.toString),
+                     LogAnnotation("complete", read.complete.toString),
+                     LogAnnotation("durationMs", took.toMillis.toString),
+                   )(ZIO.logInfo("Sources parsed"))
+              _ <- save(gav, declarations)
             yield Some(declarations.map(summary))
 
-  /** The Java, Scala and Kotlin files of the version's sources jar; `None` if it has none. */
-  def sources(gav: GroupArtifactVersion): ZIO[Env, Extractor.JarError, Option[List[(String, String)]]] =
+  /** Files are read and parsed in batches of at most this many bytes (by their entries' sizes) and files. */
+  private val batchBytes: Long = 8L * 1024 * 1024
+  private val batchFiles: Int  = 64
+
+  /**
+   * How long reading one version's sources may take. Parsing runs under the one permit, so a
+   * jar built to parse slowly held up every sources-backed page for as long as it took,
+   * and, as nothing was saved, again on the next request. Past this, the batches read so far
+   * are kept and saved (`complete=false` in the log), so the version isn't read again.
+   * microsoft-graph, the biggest seen, took ~65 s.
+   */
+  val parseBudget: Duration = 3.minutes
+
+  /** What [[readSources]] got from a version's sources: whether it read every file. */
+  case class Read[A](files: Int, items: Chunk[A], complete: Boolean)
+
+  /**
+   * Runs `parse` (blocking) over the Java, Scala and Kotlin files of the version's sources
+   * jar, a batch at a time, until it has `limit` items or [[parseBudget]] has passed;
+   * `None` if there is no sources jar. Only one batch's text is in memory at once: holding
+   * every file of a jar of thousands of highly compressible 500 KB files (a few MB to
+   * download) ran the dyno out of heap, and it restarted with nothing saved. Each file is
+   * read through `Extractor.readEntryText`, so one bigger than `SourceDocs.maxFileBytes` is
+   * skipped whatever size its entry claims.
+   */
+  def readSources[A](gav: GroupArtifactVersion, limit: Int)(parse: List[(String, String)] => List[A]): ZIO[Env, Extractor.JarError, Option[Read[A]]] =
     ZIO.serviceWithZIO[Extractor.SourcesCache](_.get(gav)).foldZIO(
       {
         case _: MavenCentral.NotFoundError => ZIO.none
         case other                         => ZIO.fail(other)
       },
       handle =>
-        handle.filterEntrySizes(name => SourceDocs.language(name).isDefined).flatMap: sizes =>
-          val wanted = sizes.collect { case (name, size) if size.forall(_ <= SourceDocs.maxFileBytes) => name }.toList.sorted
-          ZIO.foreach(wanted)(name => handle.readEntryString(name).map(name -> _).option).map(read => Some(read.flatten)),
+        def readBatch(names: List[String]): UIO[List[(String, String)]] =
+          ZIO.foreach(names)(name => Extractor.readEntryText(handle, name, SourceDocs.maxFileBytes.toInt).option.map(_.map(name -> _)))
+            .map(_.flatten)
+        def loop(batches: List[List[String]], deadline: Long, read: Read[A]): UIO[Read[A]] =
+          batches match
+            case Nil => ZIO.succeed(read)
+            case batch :: rest =>
+              Clock.nanoTime.flatMap: now =>
+                if read.items.size >= limit || now - deadline > 0 then ZIO.succeed(read.copy(complete = false))
+                else
+                  readBatch(batch).flatMap: files =>
+                    ZIO.succeedBlocking(parse(files)).flatMap: items =>
+                      loop(rest, deadline, Read(read.files + files.size, read.items ++ items, complete = true))
+        for
+          sizes <- handle.filterEntrySizes(name => SourceDocs.language(name).isDefined)
+          start <- Clock.nanoTime
+          read  <- loop(batches(sizes), start + parseBudget.toNanos, Read(0, Chunk.empty, complete = true))
+        yield Some(read),
     )
+
+  /** The files worth reading, by name, grouped into batches of at most [[batchBytes]] and [[batchFiles]]. */
+  private def batches(sizes: Map[String, Option[Long]]): List[List[String]] =
+    val wanted = sizes.toList.collect { case (name, size) if size.forall(_ <= SourceDocs.maxFileBytes) => name -> size.getOrElse(SourceDocs.maxFileBytes) }
+    val (done, current, _) = wanted.sortBy(_._1).foldLeft((List.empty[List[String]], List.empty[String], 0L)):
+      case ((done, current, bytes), (name, size)) =>
+        if current.nonEmpty && (bytes + size > batchBytes || current.size >= batchFiles) then (current.reverse :: done, List(name), size)
+        else (done, name :: current, bytes + size)
+    (if current.isEmpty then done else current.reverse :: done).reverse
 
   private def summary(d: Declaration): Summary =
     Summary(SourceDocs.id(d), d.fqn, d.kind, d.signature)
@@ -216,6 +265,8 @@ object SourceDocsStore:
     withDb(gav, "write", ()):
       transaction("save source docs"):
         for
+          // A bulk write: past `Db.statementTimeout` (see there).
+          _    <- sql"set local statement_timeout = '120s'".zUpdate
           json <- ZIO.fromEither(Db.jsonWithoutNul(rows)).mapError(IllegalArgumentException(_))
           _ <- sql"delete from source_docs where group_id = $g and artifact_id = $a and version = $v".zUpdate
           _ <- sql"""insert into source_docs (group_id, artifact_id, version, parser_version, declarations)

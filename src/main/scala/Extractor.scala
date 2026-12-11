@@ -187,10 +187,45 @@ object Extractor:
     handle: JarCache.JarHandle,
     gav: GroupArtifactVersion,
     path: String,
-  ): IO[JavadocFileNotFound | EmptyJar, String] =
-    handle.readEntryString(normalizePath(path)).catchAll: _ =>
-      isEmptyJar(handle).flatMap: empty =>
-        if empty then ZIO.fail(EmptyJar(gav)) else ZIO.fail(JavadocFileNotFound(gav, path))
+  ): IO[JavadocFileNotFound | EmptyJar | JarCache.UpstreamCorruptError, String] =
+    readEntryText(handle, normalizePath(path), maxEntryBytes).catchAll:
+      case tooBig: JarCache.UpstreamCorruptError => ZIO.fail(tooBig)
+      case _: JarCache.JarEntryNotFound =>
+        isEmptyJar(handle).flatMap: empty =>
+          if empty then ZIO.fail(EmptyJar(gav)) else ZIO.fail(JavadocFileNotFound(gav, path))
+
+  /**
+   * The most bytes of one jar entry read into memory: a page to convert, a source file. A
+   * jar is the publisher's, and so is the size its central directory gives an entry:
+   * `ZipFile` inflates past that size, and zio-mavencentral's `readEntry` appends the rest,
+   * so a 100 KB entry claiming 100 bytes read as 100 MB. On one dyno that exits on
+   * `OutOfMemoryError`, an unbounded read was a restart on demand. [[readEntryBytes]]
+   * counts the bytes it inflates and stops past the limit.
+   */
+  val maxEntryBytes: Int = 16 * 1024 * 1024
+
+  /** Symbol listings (`searchData.js`, `pages.json`, `element-list`) of big libraries are bigger than a page. */
+  val maxIndexBytes: Int = 32 * 1024 * 1024
+
+  private def tooBig(handle: JarCache.JarHandle, path: String, max: Int): JarCache.UpstreamCorruptError =
+    JarCache.UpstreamCorruptError(handle.gav, handle.sizeBytes, s"its entry '$path' is over ${max / 1024} KB uncompressed")
+
+  /**
+   * One entry's bytes, at most `max` of them: an entry that claims more fails at once, and one
+   * that inflates to more (whatever it claims) fails when its `max + 1`-th byte is read, so at
+   * most about `max` bytes are ever in memory. Too big is [[JarCache.UpstreamCorruptError]]:
+   * the jar can't be served as published, like a jar that isn't a zip.
+   */
+  def readEntryBytes(handle: JarCache.JarHandle, path: String, max: Int): IO[JarCache.JarEntryNotFound | JarCache.UpstreamCorruptError, Chunk[Byte]] =
+    handle.entrySize(path).flatMap:
+      case Some(size) if size > max => ZIO.fail(tooBig(handle, path, max))
+      case _ =>
+        handle.streamEntry(path, streamChunk).take(max.toLong + 1).runCollect
+          .filterOrFail(_.size <= max)(tooBig(handle, path, max))
+
+  /** [[readEntryBytes]] as UTF-8 text. */
+  def readEntryText(handle: JarCache.JarHandle, path: String, max: Int): IO[JarCache.JarEntryNotFound | JarCache.UpstreamCorruptError, String] =
+    readEntryBytes(handle, path, max).map(bytes => String(bytes.toArray, java.nio.charset.StandardCharsets.UTF_8))
 
   def parseScaladoc(contents: String): Either[String, Set[Content]] =
     import zio.json.*
@@ -218,7 +253,7 @@ object Extractor:
   // todo: handle older versions of scaladoc
   def javadocScalaFormat(gav: GroupArtifactVersion, handle: JarCache.JarHandle):
       ZIO[Any, JavadocFormatFailure, Set[Content]] =
-    handle.readEntryString("scripts/searchData.js")
+    readEntryText(handle, "scripts/searchData.js", maxIndexBytes)
       .mapError(_ => JavadocFormatFailure())
       .flatMap: raw =>
         val contents = raw.stripPrefix("pages = ").stripSuffix(";")
@@ -227,7 +262,7 @@ object Extractor:
   // todo: handle older versions of dokka
   def javadocKotlinFormat(gav: GroupArtifactVersion, handle: JarCache.JarHandle):
       ZIO[Any, JavadocFormatFailure, Set[Content]] =
-    handle.readEntryString("scripts/pages.json")
+    readEntryText(handle, "scripts/pages.json", maxIndexBytes)
       .mapError(_ => JavadocFormatFailure())
       .flatMap: contents =>
         ZIO.fromEither(parseKotlindoc(contents)).orElseFail(JavadocFormatFailure())
@@ -281,7 +316,7 @@ object Extractor:
   def javadocDokkaFormat(gav: GroupArtifactVersion, handle: JarCache.JarHandle):
       ZIO[Any, JavadocFormatFailure, Set[Content]] =
     handle.filterEntryNames(name => name == "package-list" || name.endsWith("/package-list"))
-      .flatMap(lists => ZIO.foreach(lists.toList)(name => handle.readEntryString(name).orElseSucceed("")))
+      .flatMap(lists => ZIO.foreach(lists.toList)(name => readEntryText(handle, name, maxIndexBytes).orElseSucceed("")))
       .map(_.toSet.flatMap(parseDokkaPackageList))
       .filterOrFail(_.nonEmpty)(JavadocFormatFailure())
 
@@ -295,8 +330,8 @@ object Extractor:
   // `bruteForce` (which only knows the simple class name).
   def javadocJavaFormat(gav: GroupArtifactVersion, handle: JarCache.JarHandle):
       ZIO[Any, JavadocFormatFailure, Set[Content]] =
-    handle.readEntryString("element-list")
-      .orElse(handle.readEntryString("package-list"))
+    readEntryText(handle, "element-list", maxIndexBytes)
+      .orElse(readEntryText(handle, "package-list", maxIndexBytes))
       .mapError(_ => JavadocFormatFailure())
       .flatMap: raw =>
         val lines = raw.linesIterator.toVector
@@ -306,21 +341,25 @@ object Extractor:
         val packages = lines.filterNot(_.startsWith("module:")).filter(_.nonEmpty)
 
         handle.entryNames.map: allEntries =>
+          // The `.html` pages by directory, grouped once: a publisher picks both the number of
+          // entries and of `element-list` lines, so scanning every entry per package was
+          // packages × entries work (2.5e9 comparisons for 50k of each) on every listing.
+          val pagesByDir: Map[String, Iterable[String]] =
+            allEntries.iterator
+              .filter(name => name.endsWith(".html") && !name.contains("class-use"))
+              .toSeq
+              .groupBy(name => name.substring(0, name.lastIndexOf('/') + 1))
           def entriesUnderPkg(prefix: String, pkg: String): Set[Content] =
-            // Match jar entries whose path begins with `<prefix><pkg-as-path>/`,
-            // are .html, and aren't package-* / class-use noise.
+            // Jar entries directly in `<prefix><pkg-as-path>/` that are .html and aren't
+            // package-* / class-use noise.
             val pkgPath = if prefix.isEmpty then pkg.replace('.', '/') + "/"
                           else prefix + "/" + pkg.replace('.', '/') + "/"
-            allEntries.collect {
-              case name if name.startsWith(pkgPath)
-                && name.endsWith(".html")
-                && !name.substring(pkgPath.length).startsWith("package-")
-                && !name.contains("class-use")
-                && !name.substring(pkgPath.length).contains("/") =>
+            pagesByDir.getOrElse(pkgPath, Nil).iterator.collect {
+              case name if !name.substring(pkgPath.length).startsWith("package-") =>
                 val fqn = name.stripSuffix(".html").replace('/', '.').stripPrefix(prefix.replace('/', '.'))
                   .stripPrefix(".")
                 Content(name, false, fqn, "", "", "")
-            }
+            }.toSet
 
           packages.flatMap: pkg =>
             val fromRoot = entriesUnderPkg("", pkg)
@@ -547,6 +586,35 @@ object Extractor:
   /** `startLine` / `endLine` that select no line of a file with `totalLines` lines. */
   case class LineRangeError(path: String, totalLines: Int, startLine: Option[Int], endLine: Option[Int]) derives CanEqual
 
+  /** A `grep` pattern over [[maxGrepChars]], or one that didn't finish matching within [[grepBudget]]. */
+  case class GrepError(path: String, pattern: String, tooLong: Boolean) derives CanEqual
+
+  given CanEqual[LineRangeError | GrepError, LineRangeError | GrepError] = CanEqual.derived
+
+  /** The longest `grep` pattern taken. */
+  val maxGrepChars: Int = 500
+
+  /**
+   * How long `grep` may spend matching one file. `java.util.regex` backtracks, so a pattern
+   * such as `(.*.){10}#` runs for minutes on one ordinary line, and a regex can't be
+   * interrupted: before this limit a few such `get_source_file` calls took every core of the
+   * dyno, with no jar of the attacker's needed. Well under Heroku's 30 s router timeout.
+   */
+  val grepBudget: Duration = 2.seconds
+
+  private final class GrepTimeout extends RuntimeException(null, null, false, false)
+
+  /** `text` for a matcher, failing with [[GrepTimeout]] once `deadline` (`System.nanoTime`) passes. */
+  private final class Deadline(text: CharSequence, deadline: Long) extends CharSequence:
+    private var reads = 0
+    def length: Int = text.length
+    def charAt(index: Int): Char =
+      reads += 1
+      if (reads & 0xfff) == 0 && System.nanoTime() - deadline > 0 then throw GrepTimeout()
+      text.charAt(index)
+    def subSequence(start: Int, end: Int): CharSequence = Deadline(text.subSequence(start, end).nn, deadline)
+    override def toString: String = text.toString
+
   /**
    * Narrows a source file to a 1-based, inclusive line range and/or the lines
    * matching `grep` (a case-insensitive regex, or literal text if it isn't a
@@ -555,11 +623,12 @@ object Extractor:
    * otherwise left them grepping a saved overflow file. Without a range or grep
    * the text is returned unchanged.
    */
-  def selectLines(path: String, text: String, startLine: Option[Int], endLine: Option[Int], grep: Option[String]): Either[LineRangeError, String] =
+  def selectLines(path: String, text: String, startLine: Option[Int], endLine: Option[Int], grep: Option[String]): Either[LineRangeError | GrepError, String] =
     // `!_.isEmpty`, not `_.nonEmpty`: under AllValuesAreNullable a String's
     // `nonEmpty` resolves through `Optional` (non-null, so always true).
     val pattern = grep.filter(!_.isEmpty)
     if startLine.isEmpty && endLine.isEmpty && pattern.isEmpty then Right(text)
+    else if pattern.exists(_.length > maxGrepChars) then Left(GrepError(path, pattern.getOrElse(""), tooLong = true))
     else
       // `linesIterator`, not `split`: see `filterContents` on AllValuesAreNullable.
       val lines = text.linesIterator.toVector
@@ -569,20 +638,25 @@ object Extractor:
       if start < 1 || start > end then Left(LineRangeError(path, total, startLine, endLine))
       else
         val numbered = lines.slice(start - 1, end).zipWithIndex.map((line, i) => (start + i, line))
-        val selected = pattern.fold(numbered)(p => numbered.filter((_, line) => lineMatcher(p)(line)))
-        val range    = if start == 1 && end == total then "" else s" (lines $start-$end)"
-        val header = pattern match
-          case None    => s"Lines $start-$end of $total in $path:"
-          case Some(p) if selected.isEmpty => s"No lines match `$p` in $path$range ($total lines)."
-          case Some(p) =>
-            val matches = if selected.size == 1 then "line matches" else "lines match"
-            s"${selected.size} $matches `$p` in $path$range ($total lines):"
-        Right((header +: selected.map((n, line) => s"$n: $line")).mkString("\n"))
+        val deadline = System.nanoTime() + grepBudget.toNanos
+        val selected =
+          try Right(pattern.map(lineMatcher(_, deadline)).fold(numbered)(matches => numbered.filter((_, line) => matches(line))))
+          catch case _: GrepTimeout => Left(GrepError(path, pattern.getOrElse(""), tooLong = false))
+        selected.map: selected =>
+          val range    = if start == 1 && end == total then "" else s" (lines $start-$end)"
+          val header = pattern match
+            case None    => s"Lines $start-$end of $total in $path:"
+            case Some(p) if selected.isEmpty => s"No lines match `$p` in $path$range ($total lines)."
+            case Some(p) =>
+              val matches = if selected.size == 1 then "line matches" else "lines match"
+              s"${selected.size} $matches `$p` in $path$range ($total lines):"
+          (header +: selected.map((n, line) => s"$n: $line")).mkString("\n")
 
-  private def lineMatcher(pattern: String): String => Boolean =
+  /** Compiled once per call, matching against a [[Deadline]]. */
+  private def lineMatcher(pattern: String, deadline: Long): String => Boolean =
     try
       val regex = java.util.regex.Pattern.compile(pattern, java.util.regex.Pattern.CASE_INSENSITIVE).nn
-      line => regex.matcher(line).nn.find()
+      line => regex.matcher(Deadline(line, deadline)).nn.find()
     catch
       case _: java.util.regex.PatternSyntaxException =>
         val lower = pattern.toLowerCase.nn
@@ -722,10 +796,14 @@ object Extractor:
       size   <- handle.entrySize(entry).mapError(notFound)
       read   <- size match
                   case Some(size) if size > streamAbove =>
-                    // The entry exists, so a failure while streaming is a defect.
-                    ZIO.succeed(Entry.Streamed(size, handle.streamEntry(entry, streamChunk).orDieWith(e => IllegalStateException(s"$e after entrySize found it"))))
+                    // The entry exists, so a failure while streaming is a defect. At most `size`
+                    // bytes: the response's Content-Length, whatever the entry inflates to.
+                    ZIO.succeed(Entry.Streamed(size, handle.streamEntry(entry, streamChunk).take(size).orDieWith(e => IllegalStateException(s"$e after entrySize found it"))))
                   case _ =>
-                    handle.readEntry(entry).mapError(notFound).map(bytes => Entry.InMemory(Chunk.fromArray(bytes)))
+                    readEntryBytes(handle, entry, streamAbove.toInt).mapError:
+                      case e: JarCache.JarEntryNotFound      => notFound(e)
+                      case e: JarCache.UpstreamCorruptError => e
+                    .map(Entry.InMemory(_))
     yield read
 
   /** Direct access to a javadoc jar's handle. Used when callers need
@@ -760,7 +838,7 @@ object Extractor:
 
   /** The jar path of the overview page: `index.html` or the page it stands in for, or
    *  dokka markdown's `index.md` when there is no `index.html`. */
-  private def indexPage(handle: JarCache.JarHandle, gav: GroupArtifactVersion): IO[JavadocFileNotFound | EmptyJar, String] =
+  private def indexPage(handle: JarCache.JarHandle, gav: GroupArtifactVersion): IO[JavadocFileNotFound | EmptyJar | JarCache.UpstreamCorruptError, String] =
     readEntryString(handle, gav, "index.html").map(html => indexTarget(html).getOrElse("index.html"))
       .catchSome:
         case notFound: JavadocFileNotFound =>
