@@ -464,8 +464,13 @@ object AppSpec extends ZIOSpecDefault:
         headResp   <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root)).copy(method = Method.HEAD).addHeader(ff))
         headBody   <- headResp.body.asString
 
+        verifyResp <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / ".well-known" / "manufact-verification.txt")).addHeader(ff))
+        verifyBody <- verifyResp.body.asString
+
       yield
         assertTrue(
+          verifyResp.status.isSuccess,
+          verifyBody == "manufact-verification=193a56a6341d9ea90b7786287d001036552410d7",
           // (1) Content Signals declared in robots.txt -> reaches "Bot-Aware"
           robotsResp.status.isSuccess,
           robotsBody.contains("Content-Signal:"),

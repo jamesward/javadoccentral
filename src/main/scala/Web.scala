@@ -806,6 +806,10 @@ object Web:
     Response(body = Body.from(agentSkillsIndexValue)(using SchemaJsonCodec.schemaBasedBinaryCodec))
       .contentType(MediaType.application.json)
 
+  // Domain-ownership verification token for Manufact.
+  val manufactVerification: Response =
+    Response.text("manufact-verification=193a56a6341d9ea90b7786287d001036552410d7")
+
   // ---- API Catalog: RFC 9727 well-known URI, body is an RFC 9264 linkset ----
   final case class CatalogLink(href: String, @fieldName("type") kind: String) derives Schema
   final case class CatalogContext(
@@ -1042,6 +1046,7 @@ object Web:
       getOrHead / ".well-known" / "agent-skills" / "index.json" -> agentSkillsIndex.toHandler,
       getOrHead / ".well-known" / "mcp" / "server-card.json" -> mcpServerCard.toHandler,
       getOrHead / ".well-known" / "api-catalog" -> apiCatalog.toHandler,
+      getOrHead / ".well-known" / "manufact-verification.txt" -> manufactVerification.toHandler,
       getOrHead / ".well-known" / trailing -> Handler.notFound,
       getOrHead / groupId -> Handler.fromFunctionHandler[(MavenCentral.GroupId, Request)](withGroupId),
       getOrHead / groupId / artifactId -> Handler.fromFunctionHandler[(MavenCentral.GroupId, MavenCentral.ArtifactId, Request)](withArtifactId),
