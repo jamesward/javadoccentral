@@ -793,7 +793,10 @@ okio, splitties), its Java, Scala and Kotlin API is read from the sources jar in
   `SymbolSource`), so a version without one answers at once: when a client walked
   microsoft-graph's versions (~65 s of parsing each), unrelated not-found pages waited
   behind the parses and answered 503 (#283, `ParseBusySpec`). Reading the entries stays
-  inside the permit: it loads every file into heap. Pruned
+  inside the permit, a batch at a time (`SourceDocsStore.readSources`: at most 8 MB / 64
+  files of text in heap, each file capped at its real size), and a version's read stops
+  after `parseBudget` (3 min) or enough declarations, saving what it has (`complete=false`
+  in the log) so it isn't read again. Pruned
   daily after 30 days unread. A version with no Java, Scala or Kotlin is stored
   with 0 declarations, so it isn't re-read.
   Size (Dec 5 2026): `source_doc` was 1.4 GB of the 1.7 GB database, about 860 MB
@@ -868,6 +871,12 @@ limiter middleware (the old `BadActorMiddleware` and per-User-Agent
 `/llms/{g}/{a}/{v}` (the markdown symbol listing) fetches a jar too, so
 `JavadocsGuard.browsedGav` counts it like `/{g}/{a}/{v}`: before, Meta's crawler
 used it for half of all jar downloads without touching its budget.
+The same budget covers the `/api` operations and MCP tools that read a jar
+(`JavadocsGuard.apiJar`, and `mcpAsApi`, which reads a `tools/call` body as the
+`/api` request it mirrors; zio-http aggregates request bodies, so reading it
+doesn't consume it), and a sources jar counts against `SourcesCache`. Only
+conditional requests that `GavCacheMiddleware` answers with an early 304 (jar
+entries, 4+ segments) skip it: `/{g}/{a}/{v}` with `If-None-Match` used to.
 Each declared crawler gets one `new-key` budget (uncached GAVs per window)
 across all its IPs (`ClientKey.crawlerOrIp`); a per-IP budget let Meta's
 crawler, rotating through dozens of IPs, download a jar every ~10 seconds and
@@ -890,6 +899,44 @@ javadoccentral routes:
 - Validate guard changes here with `../zio-http-guard` in `.local-deps`. Production still uses
   the published `zio-http-guard` version pinned in `build.sbt`, so deployment
   requires publishing the library and bumping that pin.
+
+### Hostile input (Dec 2026 adversarial review)
+
+A jar is its publisher's, and every request is anyone's. On one 1 GB dyno with
+`-XX:+ExitOnOutOfMemoryError` and a 30 s router timeout, unbounded memory is a
+restart on demand and unbounded CPU an outage, so:
+
+- **Jar entries**: never `JarHandle.readEntry`/`readEntryString` (they trust the
+  central directory's size, and `ZipFile` inflates past it: 100 KB claiming 100
+  bytes read as 100 MB). Use `Extractor.readEntryBytes`/`readEntryText` with a
+  limit (`maxEntryBytes` 16 MB, `maxIndexBytes` 32 MB, `SourceDocs.maxFileBytes`);
+  too big is `JarCache.UpstreamCorruptError`. Streamed entries are cut at their
+  `Content-Length`. `UntrustedJarSpec` builds such a jar.
+- **Regexes on caller input**: `get_source_file`'s `grep` matches through
+  `Extractor.Deadline` (`grepBudget` 2 s, `maxGrepChars` 500, on a blocking
+  thread): `(.*.){10}#` ran 40 s+ per line before. Regexes over publisher text
+  must not backtrack: bound the input (`SourceDocs.maxRawDocChars`) and avoid
+  overlapping quantifiers (the Scaladoc `[[link]]` regex was quadratic).
+- **AI search** has its own budget (`SymbolSearch.AiBudget`: `AI_SEARCH_PER_CLIENT`
+  20, `AI_SEARCH_TOTAL` 300 per `AI_SEARCH_WINDOW` 1h, by the guard's `client_ip`
+  log annotation), takes queries up to 200 characters, quotes them in the prompt
+  without backticks or control characters, and indexes at most 5 suggestions.
+  Over budget is an `expected` `SearchError` (logged at INFO, not ERROR).
+- **Postgres**: `statement_timeout` 20 s on every connection (`Db.statementTimeout`;
+  bulk-write transactions `set local` 120 s); 57014 is WARN, not a query bug.
+  Symbol-name parts under 3 characters are dropped from `containing` (no trigram:
+  a full table scan).
+- **Headers**: `Vary: Accept` on GAV paths (a page is HTML or markdown by `Accept`
+  under year-long `immutable` headers) and `X-Content-Type-Options: nosniff` on
+  everything (`Web.withResponseHeaders`, which also sees the early 304s).
+- Error bodies never carry a driver's or provider's message (`SearchError`,
+  `artifactSearch`, `/llms`): log it, answer with what to do.
+- Still open: publisher HTML/JS is served on the app's own origin (a CSP `sandbox`
+  breaks frames-era javadoc and `localStorage`; the fix is a separate origin for
+  jar content); the name tier of `symbol_to_artifact` stops at any artifact whose
+  name contains the query, so a published `…:objectmapper-…` hides jackson-databind;
+  zio-mavencentral's own `readEntry` should cap reads too; the native
+  `html-to-markdown` converter gets publisher HTML of up to `maxRawDocChars`.
 
 ### Caching disk-backed values
 

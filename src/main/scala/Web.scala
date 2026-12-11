@@ -609,11 +609,11 @@ object Web:
     indexQueryRedirect(request).map(_.toHandler).getOrElse {
     request.queryParameters.map.keys.filterNot(_ == "groupId").headOption.fold(Response.html(UI.page("javadocs.dev", UI.index)).addHeader("Link", UI.linkHeaderValue).toHandler):
       query =>
-        // todo: rate limit
+        // AI search has its own budget (`SymbolSearch.AiBudget`); failures are logged where they happen.
         Handler.fromZIO:
           SymbolSearch.search(query).tapError:
             e =>
-              ZIO.logAnnotate(LogAnnotation("query", query))(ZIO.logErrorCause("SymbolSearch.search failed", Cause.fail(e)))
+              ZIO.logAnnotate(LogAnnotation("query", query), LogAnnotation("reason", e.message))(ZIO.logInfo("Symbol search answered no results"))
         .flatMap:
           results =>
             if acceptsMarkdown(request) then
@@ -877,33 +877,34 @@ object Web:
       |`https://www.javadocs.dev/.well-known/agent-skills/index.json`.
       |""".stripMargin
 
+  // Like the sitemaps: the group ids, and one group's artifacts by the unique index, not the whole
+  // `artifact` table per request (any `/llms/<random>` read all of it), and a 503 when the
+  // index is unavailable, not a 500 carrying the driver's message.
   val llmsTxt: Handler[SymbolIndex, Nothing, Request, Response] =
     Handler.fromZIO:
-      SymbolIndex.allGroupArtifacts.fold(
-        error =>
-          Response(status = Status.InternalServerError, body = Body.fromString(error.getMessage)),
-        groupArtifacts =>
-          val groups = groupArtifacts.map(_.groupId).toSeq.sortBy(_.toString)
+      SymbolIndex.allGroupIds.foldZIO(
+        indexUnavailable,
+        groupIds =>
+          val groups = groupIds.toSeq.sortBy(_.toString)
           val md = llmsHeader + "\n## Groups\n\n" +
             groups.map(g => s"- [$g](https://www.javadocs.dev/llms/$g)").mkString("\n") + "\n"
-          plainTextResponse(md)
+          ZIO.succeed(plainTextResponse(md))
       )
 
   def llmsGroup(gId: MavenCentral.GroupId, @unused request: Request): Handler[SymbolIndex, Nothing, (MavenCentral.GroupId, Request), Response] =
     Handler.fromZIO:
-      SymbolIndex.allGroupArtifacts.fold(
-        error =>
-          Response(status = Status.InternalServerError, body = Body.fromString(error.getMessage)),
-        groupArtifacts =>
-          val filtered = groupArtifacts.filter(_.groupId == gId)
-          if filtered.isEmpty then
-            Response(status = Status.NotFound, body = Body.fromString(s"Group $gId not found"))
-          else
-            val md = s"# $gId\n\n## Artifacts\n\n" +
-              filtered.toSeq.sortBy(_.artifactId.toString).map: ga =>
-                s"- [${ga.artifactId}](https://www.javadocs.dev/llms/$gId/${ga.artifactId})"
-              .mkString("\n") + "\n"
-            plainTextResponse(md)
+      SymbolIndex.groupArtifactsIn(gId).foldZIO(
+        indexUnavailable,
+        filtered =>
+          ZIO.succeed:
+            if filtered.isEmpty then
+              Response(status = Status.NotFound, body = Body.fromString(s"Group $gId not found"))
+            else
+              val md = s"# $gId\n\n## Artifacts\n\n" +
+                filtered.toSeq.sortBy(_.artifactId.toString).map: ga =>
+                  s"- [${ga.artifactId}](https://www.javadocs.dev/llms/$gId/${ga.artifactId})"
+                .mkString("\n") + "\n"
+              plainTextResponse(md)
       )
 
   def llmsArtifact(gId: MavenCentral.GroupId, aId: MavenCentral.ArtifactId, @unused request: Request): Handler[MavenCache & MavenCentralRepo, Nothing, (MavenCentral.GroupId, MavenCentral.ArtifactId, Request), Response] =
@@ -933,11 +934,11 @@ object Web:
   // fast with a retryable 503 rather than letting the request hit Heroku's
   // 30 s router timeout (H12).
   private def indexUnavailable(cause: Throwable): UIO[Response] =
-    Db.logQueryFailure("Sitemap: symbol index unavailable", Cause.fail(cause)).as:
+    Db.logQueryFailure("Symbol index unavailable", Cause.fail(cause)).as:
       Response(
         status  = Status.ServiceUnavailable,
         headers = Headers(Header.RetryAfter.ByDuration(60.seconds), Header.CacheControl.NoStore),
-        body    = Body.fromString("The sitemap is temporarily unavailable. Please retry shortly."),
+        body    = Body.fromString("The symbol index is temporarily unavailable. Please retry shortly."),
       )
 
   private def xmlResponse(xml: scala.xml.Elem): Response =
@@ -1089,9 +1090,30 @@ object Web:
         case (false, response) => response
     )
 
+  /**
+   * Headers on every response, 304s and errors included.
+   *
+   * `Vary: Accept` on GAV paths: a page there is HTML or, for `Accept: text/markdown`, markdown,
+   * under the same `public, immutable` year-long cache headers and path-derived ETag, so a
+   * shared cache (or a 304 revalidation) could hand one to a client that asked for the other.
+   *
+   * `X-Content-Type-Options: nosniff`: jar entries are the publisher's bytes, served with a
+   * type from their name; browsers mustn't guess another (an `application/octet-stream` entry
+   * that looks like HTML would otherwise render as a page on this origin).
+   */
+  private def withResponseHeaders[R](routes: Routes[R, Response]): Routes[R, Response] =
+    def add(request: Request)(response: Response): Response =
+      val nosniff = response.addHeader("X-Content-Type-Options", "nosniff")
+      if GavCacheMiddleware.isImmutableAssetPath(request) && !response.headers.contains(Header.Vary.name) then
+        nosniff.addHeader(Header.Vary("Accept"))
+      else nosniff
+    routes.transform[R]: handler =>
+      Handler.scoped[R]:
+        Handler.fromFunctionZIO[Request](request => handler(request).mapBoth(add(request), add(request)))
+
   // Request lines are logged at INFO with the headers that identify a client
   // or tell a script from a browser. The guard (see `JavadocsGuard`) sits
   // outermost, so every log line of a request, including "Downloading jar",
   // carries client_ip / guard_tier; it also logs a per-minute guard_stats.
   val appWithMiddleware: Routes[Guard & MavenCache & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & Extractor.LatestCache & Client & MavenCentralRepo & SymbolIndex & HerokuInference & SymbolSearch.SymbolSearchGuard, Response] =
-    app @@ immutableAssetNotModified @@ immutableAssetCacheHeaders @@ Middleware.requestLogging(loggedRequestHeaders = ClientId.identifyingHeaders) @@ headStripBody @@ Guard.fromEnvironment
+    withResponseHeaders(app @@ immutableAssetNotModified @@ immutableAssetCacheHeaders) @@ Middleware.requestLogging(loggedRequestHeaders = ClientId.identifyingHeaders) @@ headStripBody @@ Guard.fromEnvironment

@@ -94,7 +94,7 @@ object JarBusySpec extends ZIOSpecDefault:
     ZLayer.scopedEnvironment(
       ZIO.withConfigProvider(ConfigProvider.fromMap(Map("GUARD_NEW_KEYS_PER_CLIENT" -> "10000")).orElse(ConfigProvider.defaultProvider)):
         JavadocsGuard.layer.build
-    ) : ZLayer[Extractor.JavadocCache, Config.Error, Guard],
+    ) : ZLayer[Extractor.JavadocCache & Extractor.SourcesCache, Config.Error, Guard],
     App.symbolSearchGuardLayer,
     Scope.default,
   ) @@ TestAspect.withLiveClock @@ TestAspect.timeout(2.minutes)

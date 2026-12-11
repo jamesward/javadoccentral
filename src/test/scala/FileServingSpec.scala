@@ -342,6 +342,9 @@ object FileServingSpec extends ZIOSpecDefault:
               Option.when(!got.headers.get("content-length").contains(got.bytes.toString))(s"content-length ${got.headers.get("content-length")} vs ${got.bytes}"),
               Option.when(revalidated.status != 304 || revalidated.bytes != 0L)(s"If-None-Match gave ${revalidated.status}"),
               Option.when(since.status != 304 || since.bytes != 0L)(s"If-Modified-Since gave ${since.status}"),
+              // A page is HTML or markdown by `Accept`, under one URL and year-long cache headers.
+              Option.when(!got.headers.get("vary").contains("Accept") || !revalidated.headers.get("vary").contains("Accept"))("vary"),
+              Option.when(!got.headers.get("x-content-type-options").contains("nosniff"))("nosniff"),
               Option.when(head.status != 200 || head.bytes != 0L || head.headers.get("content-length") != got.headers.get("content-length"))(s"HEAD ${head.status} ${head.headers.get("content-length")}"),
             ).flatten
           yield

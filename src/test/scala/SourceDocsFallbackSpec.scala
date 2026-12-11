@@ -40,7 +40,7 @@ object SourceDocsFallbackSpec extends ZIOSpecDefault:
   private def jsonLinks(body: String): List[String] =
     body.fromJson[List[Json.Obj]].toOption.toList.flatten.flatMap(_.get("link").flatMap(_.asString))
 
-  private val suiteGuard: ZLayer[Extractor.JavadocCache, Config.Error, Guard] =
+  private val suiteGuard: ZLayer[Extractor.JavadocCache & Extractor.SourcesCache, Config.Error, Guard] =
     ZLayer.scopedEnvironment:
       ZIO.withConfigProvider(ConfigProvider.fromMap(Map("GUARD_NEW_KEYS_PER_CLIENT" -> "10000")).orElse(ConfigProvider.defaultProvider)):
         JavadocsGuard.layer.build

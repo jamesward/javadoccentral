@@ -58,7 +58,7 @@ object AppSpec extends ZIOSpecDefault:
    * during a Maven Central outage would run it out and get 429s even once Maven Central is
    * back. Only the crawler-budget test checks the limit, on a guard of its own.
    */
-  private val suiteGuard: ZLayer[Extractor.JavadocCache, Config.Error, Guard] =
+  private val suiteGuard: ZLayer[Extractor.JavadocCache & Extractor.SourcesCache, Config.Error, Guard] =
     ZLayer.scopedEnvironment:
       ZIO.withConfigProvider(ConfigProvider.fromMap(Map("GUARD_NEW_KEYS_PER_CLIENT" -> "10000")).orElse(ConfigProvider.defaultProvider)):
         JavadocsGuard.layer.build

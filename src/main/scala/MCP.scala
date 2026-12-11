@@ -81,8 +81,8 @@ object MCP:
     @description("Optional. Last line to return (1-based, inclusive). Omit to read to the end of the file.")
     endLine: Option[Int] = None,
     @description("Optional. Only return lines matching this case-insensitive regex (matched as plain text if it " +
-      "is not a valid regex), e.g. \"def apply\" or \"class .*Codec\". Combine with startLine/endLine to " +
-      "search part of the file.")
+      "is not a valid regex), e.g. \"def apply\" or \"class .*Codec\". At most 500 characters, and matching " +
+      "stops after 2 seconds. Combine with startLine/endLine to search part of the file.")
     grep: Option[String] = None,
   ) derives Schema:
     def gav: GroupArtifactVersion = GroupArtifactVersion(groupId, artifactId, version)
@@ -171,7 +171,17 @@ object MCP:
             "could not be converted to text."
         case e: (NotFoundError | JarCache.UpstreamCorruptError | JarCache.UpstreamUnavailableError | Extractor.JarBusy) => jar(kind)(e)
 
-    def lines(gav: GroupArtifactVersion)(e: Extractor.LineRangeError): String =
+    def lines(gav: GroupArtifactVersion)(e: Extractor.LineRangeError | Extractor.GrepError): String = e match
+      case e: Extractor.LineRangeError => lineRange(gav)(e)
+      case Extractor.GrepError(path, pattern, true) =>
+        s"The `grep` pattern is ${pattern.length} characters; at most ${Extractor.maxGrepChars} are taken. Pass a shorter " +
+          s"pattern to search '$path'."
+      case Extractor.GrepError(path, _, false) =>
+        s"The `grep` pattern took over ${Extractor.grepBudget.toSeconds} s to match '$path' in the sources jar for " +
+          s"${coordinates(gav)}, so it was stopped. Nested repetition such as `(.*a)*` backtracks without end: pass " +
+          "plain text or a simpler regex."
+
+    private def lineRange(gav: GroupArtifactVersion)(e: Extractor.LineRangeError): String =
       val requested = List(e.startLine.map(n => s"startLine=$n"), e.endLine.map(n => s"endLine=$n")).flatten.mkString(" ")
       s"'${e.path}' in the sources jar for ${coordinates(gav)} has ${e.totalLines} lines, so $requested " +
         s"selects none. Pass 1 <= startLine <= endLine (endLine past ${e.totalLines} reads to the end), " +
@@ -204,8 +214,9 @@ object MCP:
         s"The sources of ${coordinates(gav)} define no `$symbol`.$closest If the symbol belongs to another " +
           "artifact, find it with symbol_to_artifact; to browse this one, use list_source_files."
 
+    // The driver's message (it can hold the SQL) is logged, not returned.
     def artifactSearch(e: Throwable): String =
-      s"The artifact search index is unavailable (${e.getMessage}). Retry later."
+      "The artifact search index is unavailable right now. Retry later."
 
   // The info-level "tool call" log now comes from zio-http-mcp's own
   // `MCP tools/call` log (tool name + arguments as structured fields), so we no
@@ -428,7 +439,9 @@ object MCP:
     ZIO.scoped(Extractor.sourceFileContents(query.gav, query.link))
       .mapError(ErrorMessages.entry(ErrorMessages.Jar.Sources))
       .flatMap: text =>
-        ZIO.fromEither(Extractor.selectLines(query.link, text, query.startLine, query.endLine, query.grep))
+        // Matching may take `Extractor.grepBudget`: off the ZIO compute threads.
+        ZIO.succeedBlocking(Extractor.selectLines(query.link, text, query.startLine, query.endLine, query.grep))
+          .flatMap(ZIO.fromEither(_))
           .mapError(ErrorMessages.lines(query.gav))
 
   val getSymbolSourceTool = McpTool("get_symbol_source")

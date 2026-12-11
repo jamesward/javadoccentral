@@ -11,11 +11,65 @@ object SymbolSearch:
 
   import MavenCentral.MavenCentralRepo
 
-  /** Artifacts being indexed right now, so concurrent requests for one artifact index it once. */
-  case class SymbolSearchGuard(active: ConcurrentMap[MavenCentral.GroupArtifact, Unit])
+  /**
+   * Artifacts being indexed right now, so concurrent requests for one artifact index it once,
+   * and the budget of AI search calls.
+   */
+  case class SymbolSearchGuard(active: ConcurrentMap[MavenCentral.GroupArtifact, Unit], ai: AiBudget)
+
+  object SymbolSearchGuard:
+    def make(settings: AiBudget.Settings = AiBudget.Settings()): UIO[SymbolSearchGuard] =
+      ConcurrentMap.empty[MavenCentral.GroupArtifact, Unit].zipWith(AiBudget.make(settings))(SymbolSearchGuard(_, _))
+
+    /** Settings from `AI_SEARCH_*` config vars (see [[AiBudget.settings]]). */
+    val layer: ZLayer[Any, Config.Error, SymbolSearchGuard] =
+      ZLayer.fromZIO(ZIO.config(AiBudget.settings).flatMap(make))
+
+  /**
+   * How many AI search calls run per `window`: at most `perClient` for one client (by the
+   * guard's `client_ip`) and `total` in all. Each call costs money, and any query that matches
+   * nothing in the index made one, from the browse search, `/api/symbol-to-artifact` and the
+   * `symbol_to_artifact` tool, with no limit (its fallout too: every suggested artifact is
+   * looked up on Maven Central and indexed). Over budget, a search answers that AI search is
+   * busy ([[SearchError]] `expected`), and the index tiers still answer.
+   */
+  final class AiBudget private (settings: AiBudget.Settings, calls: Ref[AiBudget.Calls]):
+    /** Records a call and returns true if `client` (`None`: unknown) is within budget. */
+    def tryCall(client: Option[String]): UIO[Boolean] =
+      Clock.instant.flatMap: now =>
+        def recent(times: Chunk[java.time.Instant]) = times.filter(t => java.time.Duration.between(t, now).compareTo(settings.window.asJava) < 0)
+        calls.modify: current =>
+          val all      = recent(current.all)
+          val byClient = current.byClient.view.mapValues(recent).filter(_._2.nonEmpty).toMap
+          val mine     = client.map(c => byClient.getOrElse(c, Chunk.empty))
+          val allowed  = all.size < settings.total && mine.forall(_.size < settings.perClient)
+          if !allowed then (false, AiBudget.Calls(all, byClient))
+          else (true, AiBudget.Calls(all :+ now, client.fold(byClient)(c => byClient.updated(c, mine.getOrElse(Chunk.empty) :+ now))))
+
+  object AiBudget:
+    final case class Settings(perClient: Int = 20, total: Int = 300, window: Duration = 1.hour)
+
+    /** `AI_SEARCH_PER_CLIENT` (20), `AI_SEARCH_TOTAL` (300) and `AI_SEARCH_WINDOW` (1h). */
+    val settings: Config[Settings] =
+      (Config.int("AI_SEARCH_PER_CLIENT").withDefault(20) ++
+        Config.int("AI_SEARCH_TOTAL").withDefault(300) ++
+        Config.duration("AI_SEARCH_WINDOW").withDefault(1.hour)).map(Settings(_, _, _))
+
+    private[SymbolSearch] final case class Calls(all: Chunk[java.time.Instant], byClient: Map[String, Chunk[java.time.Instant]])
+
+    def make(settings: Settings): UIO[AiBudget] =
+      Ref.make(Calls(Chunk.empty, Map.empty)).map(AiBudget(settings, _))
 
   case class InferenceError(message: String)
-  case class SearchError(message: String)
+
+  /** @param expected a refusal by design (AI search over budget, a query too long), not a fault: not logged as an error. */
+  case class SearchError(message: String, expected: Boolean = false)
+
+  /** Longer queries never go to AI search: no symbol name is this long, and every character is paid for. */
+  val maxAiQueryChars: Int = 200
+
+  /** At most this many of AI search's suggestions are looked up and indexed. */
+  val maxAiResults: Int = 5
 
   // for deserializing inference responses
   given JsonCodec[MavenCentral.GroupArtifact] = zio.schema.codec.JsonCodec.jsonCodec(MavenCentral.GroupArtifact.schema)
@@ -70,8 +124,10 @@ object SymbolSearch:
 
   // todo: heroku inference structured output??
   def aiSearch(symbol: String): ZIO[HerokuInference & Client & Scope, InferenceError, Set[MavenCentral.GroupArtifact]] =
+    // The query is the caller's: it can't close the quote or start new lines of instructions.
+    val quoted = symbol.replaceAll("[`\\p{Cntrl}]", " ").nn.trim
     val prompt =
-      s"""List the most probable maven central artifacts that contain the symbol: `$symbol`
+      s"""List the most probable maven central artifacts that contain the symbol: `$quoted`
         |If you don't know the maven group id or artifact id, just return an empty list.
         |The response must be JSON structured in this format:
         |[
@@ -197,13 +253,19 @@ object SymbolSearch:
     Resolution.symbols.run(symbol).mapError(_.error)
 
   def search(symbol: String): ZIO[SymbolIndex & HerokuInference & Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolSearchGuard, SearchError, Set[MavenCentral.GroupArtifact]] =
-    Resolution.machine.run(Resolution.Query(symbol)).mapBoth(
-      failed =>
+    // An index failure is logged here; clients get what to do, not the driver's message (it can hold the SQL).
+    Resolution.machine.run(Resolution.Query(symbol))
+      .tapError: failed =>
         failed.error match
-          case e: SearchError => e
-          case e: Throwable   => SearchError(e.toString),
-      _.artifacts,
-    )
+          case e: Throwable => ZIO.logAnnotate(LogAnnotation("symbol", symbol))(Db.logQueryFailure("Symbol search failed", Cause.fail(e)))
+          case _            => ZIO.unit
+      .mapBoth(
+        failed =>
+          failed.error match
+            case e: SearchError => e
+            case _: Throwable   => SearchError("The symbol index is unavailable right now. Retry shortly."),
+        _.artifacts,
+      )
 
   /** Asks AI search for the artifacts, keeps the real ones, and schedules indexing them. */
   private def aiSearchAndIndex(symbol: String): ZIO[HerokuInference & Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolIndex & SymbolSearchGuard, SearchError, Set[MavenCentral.GroupArtifact]] =
@@ -211,11 +273,15 @@ object SymbolSearch:
     // scope is local to the AI call (the body is fully materialized
     // here) so we don't propagate `Scope` out of `search`.
     for
-      aiResults <- ZIO.scoped(aiSearch(symbol)).mapError(e => SearchError(e.message)).tapError: e =>
-                     ZIO.logAnnotate(
-                       LogAnnotation("symbol", symbol),
-                       LogAnnotation("error", e.message),
-                     )(ZIO.logError("aiSearch failed"))
+      _         <- aiAllowed(symbol)
+      // The provider's error (its response body) is logged, not returned.
+      aiResults <- ZIO.scoped(aiSearch(symbol))
+                     .tapError: e =>
+                       ZIO.logAnnotate(
+                         LogAnnotation("symbol", symbol),
+                         LogAnnotation("error", e.message),
+                       )(ZIO.logError("aiSearch failed"))
+                     .mapBoth(_ => SearchError(s"No indexed artifact has a symbol matching `$symbol`, and AI search failed. Retry later."), _.take(maxAiResults))
       _         <- ZIO.logAnnotate(
                      LogAnnotation("symbol", symbol),
                      LogAnnotation("results", aiResults.size.toString),
@@ -231,6 +297,21 @@ object SymbolSearch:
       // keep it that way: a `Scope` used here would be closed under the daemon.
       _         <- ZIO.collectAllParDiscard(validated.map(indexLatest)).forkDaemon
     yield validated
+
+  /** Fails with an `expected` [[SearchError]] for a query AI search won't take: too long, or over the [[AiBudget]]. */
+  private def aiAllowed(symbol: String): ZIO[SymbolSearchGuard, SearchError, Unit] =
+    if symbol.length > maxAiQueryChars then
+      ZIO.fail(SearchError(s"No indexed artifact has a symbol matching the query, and queries over $maxAiQueryChars " +
+        "characters aren't sent to AI search. Search for a class name or a fully-qualified name.", expected = true))
+    else
+      for
+        client  <- ZIO.logAnnotations.map(_.get("client_ip"))
+        allowed <- ZIO.serviceWithZIO[SymbolSearchGuard](_.ai.tryCall(client))
+        _       <- ZIO.logAnnotate(LogAnnotation("symbol", symbol))(ZIO.logInfo("AI search over budget")).unless(allowed)
+        _       <- ZIO.fail(SearchError(s"No indexed artifact has a symbol matching `$symbol`, and AI search, which " +
+                     "finds artifacts that aren't indexed yet, is over its limit right now. Retry later, or find the " +
+                     "artifact by name with search_artifacts.", expected = true)).unless(allowed)
+      yield ()
 
   private def indexLatest(groupArtifact: MavenCentral.GroupArtifact): ZIO[Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolIndex & SymbolSearchGuard, Nothing, Unit] =
     Extractor.latest(groupArtifact).flatMap: latest =>
@@ -281,6 +362,7 @@ object SymbolSearch:
 
   def searchGroupArtifacts(query: String): ZIO[SymbolIndex, Throwable, Set[MavenCentral.GroupArtifact]] =
     NameSearch.machine.run(NameSearch.ByName(query)).mapBoth(_.error, _.artifacts)
+      .tapError(e => Db.logQueryFailure("Artifact search failed", Cause.fail(e)))
 
   /**
    * Indexing one parsed artifact version, as a [[StateMachine]]:

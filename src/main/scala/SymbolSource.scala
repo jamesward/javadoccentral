@@ -240,18 +240,19 @@ object SymbolSource:
     stored(gav).flatMap:
       case Some(count) => ZIO.some(count)
       case None =>
-        SourceDocsStore.sources(gav).flatMap:
-          case None => ZIO.none
-          case Some(files) =>
+        SourceDocsStore.readSources(gav, SourceLocations.maxDefinitions)(SourceLocations.locateAll).timed.flatMap:
+          case (_, None) => ZIO.none
+          case (took, Some(read)) =>
+            val definitions = read.items.take(SourceLocations.maxDefinitions).toList
             for
-              (took, definitions) <- ZIO.succeedBlocking(SourceLocations.locateAll(files)).timed
-              _                   <- ZIO.logAnnotate(
-                                       LogAnnotation("gav", gav.toString),
-                                       LogAnnotation("files", files.size.toString),
-                                       LogAnnotation("definitions", definitions.size.toString),
-                                       LogAnnotation("durationMs", took.toMillis.toString),
-                                     )(ZIO.logInfo("Sources located"))
-              _                   <- save(gav, definitions)
+              _ <- ZIO.logAnnotate(
+                     LogAnnotation("gav", gav.toString),
+                     LogAnnotation("files", read.files.toString),
+                     LogAnnotation("definitions", definitions.size.toString),
+                     LogAnnotation("complete", read.complete.toString),
+                     LogAnnotation("durationMs", took.toMillis.toString),
+                   )(ZIO.logInfo("Sources located"))
+              _ <- save(gav, definitions)
             yield Some(definitions.size)
 
   /** What `jsonb_to_recordset` reads to insert a version's definitions in one statement. */
@@ -270,6 +271,8 @@ object SymbolSource:
     db(gav, "write"):
       transaction("save symbol sources"):
         for
+          // A bulk write: past `Db.statementTimeout` (see there).
+          _    <- sql"set local statement_timeout = '120s'".zUpdate
           json <- ZIO.fromEither(Db.jsonWithoutNul(rows)).mapError(IllegalArgumentException(_))
           _ <- sql"delete from symbol_sources where group_id = $g and artifact_id = $a and version = $v".zUpdate
           _ <- sql"""insert into symbol_sources (group_id, artifact_id, version, parser_version, definitions)

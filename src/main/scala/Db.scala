@@ -60,6 +60,18 @@ object Db:
    */
   val connectionTimeout: Duration = 5.seconds
 
+  /**
+   * How long one statement may run (Postgres' `statement_timeout`, set on every connection).
+   * The pool has 5 connections, so 5 slow queries (a symbol search whose words are too short
+   * for the trigram index scans the whole `symbol` table) made every other query wait
+   * [[connectionTimeout]] and fail, and [[Health]] then skipped the store for 30 s. Below
+   * Heroku's 30 s router timeout. Bulk writes on daemon fibers (a version's source docs, ~26 MB
+   * of jsonb; an artifact's symbols) raise it for their transaction with
+   * `set local statement_timeout = '120s'`. A cancelled statement is logged at WARN
+   * (SQLSTATE 57014, [[timedOut]]).
+   */
+  val statementTimeout: Duration = 20.seconds
+
   def dataSourceLayer(jdbc: Jdbc, poolName: String, maxPoolSize: Int): ZLayer[Any, Throwable, DataSource] =
     ZLayer.scoped:
       ZIO.fromAutoCloseable:
@@ -72,6 +84,7 @@ object Db:
           config.setMaximumPoolSize(maxPoolSize)
           config.setInitializationFailTimeout(-1)
           config.setConnectionTimeout(connectionTimeout.toMillis)
+          config.addDataSourceProperty("options", s"-c statement_timeout=${statementTimeout.toMillis}")
           HikariDataSource(config)
     .map(env => ZEnvironment[DataSource](env.get))
 
@@ -112,7 +125,14 @@ object Db:
   /** Whether `cause` comes from the database but says nothing about it being unreachable or
    *  read-only: a bad query, data Postgres refused, a decoding error. Code to fix, not to wait out. */
   def isQueryBug(cause: Cause[Any]): Boolean =
-    throwables(cause).exists(t => isSql(t) && problem(t).isEmpty)
+    throwables(cause).exists(t => isSql(t) && problem(t).isEmpty && !timedOut(t))
+
+  /** Whether `t` is a statement cancelled by [[statementTimeout]] (SQLSTATE 57014): a slow
+   *  query or a busy database, which passes, not a bug. */
+  def timedOut(t: Throwable): Boolean =
+    Iterator.iterate(Option(t))(_.flatMap(e => Option(e.getCause))).take(10).flatten.exists:
+      case sql: java.sql.SQLException => Option(sql.getSQLState).contains("57014")
+      case _                          => false
 
   private def isSql(t: Throwable | Null): Boolean =
     Iterator.iterate(t)(e => if e == null then null else e.getCause).take(10).exists(_.isInstanceOf[java.sql.SQLException])
@@ -124,7 +144,7 @@ object Db:
    */
   def logQueryFailure(message: => String, cause: Cause[Throwable]): UIO[Unit] =
     if skipped(cause) then ZIO.unit
-    else if throwables(cause).exists(problem(_).isDefined) then ZIO.logWarningCause(message, cause)
+    else if throwables(cause).exists(t => problem(t).isDefined || timedOut(t)) then ZIO.logWarningCause(message, cause)
     else ZIO.logErrorCause(message, cause)
 
   /** What a failure says about the database. */

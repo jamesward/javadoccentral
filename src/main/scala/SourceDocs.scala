@@ -39,6 +39,13 @@ object SourceDocs:
   val maxMembers: Int = 2000
   /** Longer doc comments and signatures are cut. */
   private val maxDocChars = 20000
+  /**
+   * Doc comments are cut to this many characters before they're rendered: the comment is the
+   * publisher's, and rendering does more than linear work on some input (a `[[` link
+   * followed by thousands of spaces; a `@tag` with thousands of continuation lines), all
+   * under the one parse permit. [[maxDocChars]] only cut the output.
+   */
+  private val maxRawDocChars = 2 * maxDocChars
   private val maxSignatureChars = 1000
 
   enum Kind derives CanEqual, JsonCodec:
@@ -91,7 +98,14 @@ object SourceDocs:
    * usually the `expect`, since `actual`s rarely repeat the docs.
    */
   def parseAll(files: Iterable[(String, String)]): List[Declaration] =
-    val all = files.iterator.flatMap(parse).toList
+    distinct(files.iterator.flatMap(parse).toList)
+
+  /** The files' declarations, in order, before [[distinct]]: for parsing a jar a batch of files at a time. */
+  def parseFiles(files: Iterable[(String, String)]): List[Declaration] =
+    files.iterator.flatMap(parse).toList
+
+  /** [[parseAll]]'s choice among every file's declarations (see there). */
+  def distinct(all: List[Declaration]): List[Declaration] =
     val documented = all.filter(_.doc.isDefined).groupBy(id).view.mapValues(_.head).toMap
     all.distinctBy(id).map(d => documented.getOrElse(id(d), d)).take(maxDeclarations)
 
@@ -283,14 +297,22 @@ object SourceDocs:
         List(Member(Kind.Constructor, c.getNameAsString, oneLine(c.getDeclarationAsString(true, true, true)), line(c), javaDoc(c)))
       case f: FieldDeclaration if javaVisible(f.getModifiers.asScala, inInterface, topLevel = false) =>
         val modifiers = f.getModifiers.asScala.map(_.getKeyword.asString).mkString(" ")
-        f.getVariables.asScala.toList.map: v =>
-          Member(Kind.Field, v.getNameAsString, oneLine(s"$modifiers ${v.getTypeAsString} ${v.getNameAsString}"), line(f), javaDoc(f))
+        // `int a, b, c;` shares one comment: render it once, not once per variable (a
+        // 20,000-character comment on 2,000 variables was 40 MB of copies).
+        val doc = javaDoc(f)
+        f.getVariables.asScala.iterator.take(maxMembers).toList.map: v =>
+          Member(Kind.Field, v.getNameAsString, oneLine(s"$modifiers ${v.getTypeAsString} ${v.getNameAsString}"), line(f), doc)
       case a: AnnotationMemberDeclaration =>
         List(Member(Kind.Method, a.getNameAsString, oneLine(s"${a.getTypeAsString} ${a.getNameAsString}()"), line(a), javaDoc(a)))
       case _ => Nil
 
   private def javaDoc(node: NodeWithJavadoc[?]): Option[String] =
-    node.getJavadoc.toScala.flatMap(renderJavadoc)
+    node.getJavadocComment.toScala.flatMap: comment =>
+      val content = comment.getContent.nn
+      val javadoc =
+        if content.length <= maxRawDocChars then comment.parse()
+        else com.github.javaparser.StaticJavaParser.parseJavadoc(content.take(maxRawDocChars), comment.isMarkdownComment)
+      renderJavadoc(javadoc.nn)
 
   private def renderJavadoc(javadoc: Javadoc): Option[String] =
     val tags   = javadoc.getBlockTags.asScala.toList
@@ -420,22 +442,28 @@ object SourceDocs:
 
   // ---- Scaladoc ----
 
-  private val wikiLink   = "\\[\\[([^\\]\\s]+)(?:\\s+([^\\]]+))?\\]\\]".r
+  // A link's target can't hold `[`, and its label must start with a non-space: otherwise
+  // `\s+` and the label overlap, and a `[[a` followed by n spaces and no `]]` backtracked
+  // n² steps (8,000 spaces: 0.56 s), under the one parse permit. Bounded lengths keep a run
+  // of `[[` linear too.
+  private val wikiLink   = "\\[\\[([^\\]\\s\\[]{1,500})(?:\\s{1,100}([^\\]\\s][^\\]]{0,500}))?\\]\\]".r
   private val tagLine    = "^@(\\w+)\\s*(.*)$".r
   private val docPrefix  = "^\\s*\\*\\s?".r
 
   /** A `/** ... */` comment as markdown: wiki syntax, `[[links]]` and `@tags`. */
   /** A `/** ... */` comment's text and its `@tag`s, each tag with its continuation lines. */
   private def docTags(comment: String): (String, Vector[(String, String)]) =
-    val body  = comment.stripPrefix("/**").stripSuffix("*/")
+    val body  = comment.take(maxRawDocChars).stripPrefix("/**").stripSuffix("*/")
     val lines = body.linesIterator.map(l => docPrefix.replaceFirstIn(l, "")).toList
-    val (text, tags) = lines.foldLeft((Vector.empty[String], Vector.empty[(String, String)])):
+    // A tag's lines are collected and joined once: appending each continuation line to the
+    // tag's text so far copied it every line (quadratic in a long tag).
+    val (text, tags) = lines.foldLeft((Vector.empty[String], Vector.empty[(String, Vector[String])])):
       case ((text, tags), l) =>
         l.trim match
-          case tagLine(tag, rest)              => (text, tags :+ (tag -> rest))
-          case more if tags.nonEmpty           => (text, tags.init :+ (tags.last._1 -> s"${tags.last._2}\n$more".trim))
+          case tagLine(tag, rest)              => (text, tags :+ (tag -> Vector(rest)))
+          case more if tags.nonEmpty           => (text, tags.init :+ (tags.last._1 -> (tags.last._2 :+ more)))
           case _                               => (text :+ l, tags)
-    (text.mkString("\n"), tags)
+    (text.mkString("\n"), tags.map((tag, parts) => tag -> parts.filter(!_.isEmpty).mkString("\n").trim))
 
   /** `@param name text` as "`name` text". */
   private def namedTag(value: String): String =

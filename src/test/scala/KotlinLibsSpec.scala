@@ -143,7 +143,7 @@ object KotlinLibsSpec extends ZIOSpecDefault:
    * one, and `MavenCentralRetry` retries during an outage would otherwise run it out (see
    * `AppSpec.suiteGuard`).
    */
-  private val suiteGuard: ZLayer[Extractor.JavadocCache, Config.Error, Guard] =
+  private val suiteGuard: ZLayer[Extractor.JavadocCache & Extractor.SourcesCache, Config.Error, Guard] =
     ZLayer.scopedEnvironment:
       ZIO.withConfigProvider(ConfigProvider.fromMap(Map("GUARD_NEW_KEYS_PER_CLIENT" -> "10000")).orElse(ConfigProvider.defaultProvider)):
         JavadocsGuard.layer.build
