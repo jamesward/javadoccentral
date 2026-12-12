@@ -132,6 +132,22 @@ cache." When editing them, keep the agent-steering posture:
   terse-and-ambiguous when the cost of an agent picking the wrong path
   is "shells out for several tool calls and burns context."
 
+## MCP handshake metadata and argument names
+
+- `MCP.serverInfo` (title, description, `websiteUrl`, the 192px `/favicon.png`
+  icon) is set with `.serverInfo(ServerInfoSource(...))`: zio-http-mcp's
+  `McpServer(name, version)` has no other way to set the optional fields.
+  `MCP.Identity` is shared with the server card (`Web.mcpServerCard`).
+  `MCP.instructions` is the agent workflow in a few sentences; keep it short.
+- Tool inputs stay camelCase (the REST API uses the same names) and also accept
+  snake_case (`group_id`, `include_pre_releases`, `start_line`, ...) via
+  zio-schema `@fieldNameAliases`, since Claude clients have been seen sending
+  snake_case. Aliases aren't in the input schema. `get_javadoc_index` and
+  `list_source_files` take `MCP.ArtifactVersionQuery` (not zio-mavencentral's
+  `GroupArtifactVersion`) so they get the aliases and this server's field docs.
+- A scalar output (`get_latest_version`'s `{"result": …}`) can't carry a
+  description: `JsonSchemaGen` ignores annotations on primitives/transforms.
+
 ## MCP tool output schemas
 
 A tool's return type becomes its MCP `outputSchema` + `structuredContent`,

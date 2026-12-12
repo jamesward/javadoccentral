@@ -4,7 +4,7 @@ import com.jamesward.zio_mavencentral.MavenCentral.*
 import com.jamesward.zio_mavencentral.JarCache
 import zio.*
 import zio.schema.{Schema, derived}
-import zio.schema.annotation.description
+import zio.schema.annotation.{description, fieldNameAliases}
 import com.jamesward.ziohttp.mcp.OptBool.*
 
 object MCP:
@@ -15,6 +15,17 @@ object MCP:
   // Content (its own non-obvious fields) is a described record from Extractor.scala.
   import com.jamesward.zio_mavencentral.MavenCentralSchemas.given
 
+  // Field descriptions shared by every tool input. They say where a value comes
+  // from, so an agent knows which tool to call first.
+  private final val groupIdDoc =
+    "The Maven groupId, e.g. \"dev.zio\". If you don't know it, find it with search_artifacts (by library name) " +
+      "or symbol_to_artifact (by class name)."
+  private final val artifactIdDoc =
+    "The Maven artifactId, e.g. \"zio_3\". Scala artifactIds usually carry a Scala-version suffix such as _3 or " +
+      "_2.13. If you don't know it, find it with search_artifacts or symbol_to_artifact."
+  private final val versionDoc =
+    "The artifact version, e.g. \"2.1.9\". Use get_latest_version to get the latest release."
+
   @description("A search query.")
   case class Symbol(
     @description("The text to search for — e.g. a class/type name, a package, or part of a groupId/artifactId.")
@@ -23,24 +34,38 @@ object MCP:
 
   @description("A Maven Central artifact (groupId and artifactId) whose latest version to resolve.")
   case class LatestVersionQuery(
-    @description("The Maven groupId, e.g. \"dev.zio\".")
+    @description(groupIdDoc) @fieldNameAliases("group_id")
     groupId: GroupId,
-    @description("The Maven artifactId, e.g. \"zio_3\".")
+    @description(artifactIdDoc) @fieldNameAliases("artifact_id")
     artifactId: ArtifactId,
     @description("Optional, default false. When true, also consider pre-releases (milestones, RCs, betas, " +
       "alphas, snapshots), e.g. to find a new API that only exists in a milestone. When false, returns the " +
       "latest release (or the newest pre-release if the artifact has no release at all).")
+    @fieldNameAliases("include_pre_releases")
     includePreReleases: Option[Boolean] = None,
   ) derives Schema:
     def groupArtifact: GroupArtifact = GroupArtifact(groupId, artifactId)
 
+  // Same fields as zio-mavencentral's GroupArtifactVersion, with this server's
+  // descriptions and snake_case aliases.
+  @description("A fully-qualified Maven Central artifact coordinate: groupId, artifactId, and version.")
+  case class ArtifactVersionQuery(
+    @description(groupIdDoc) @fieldNameAliases("group_id")
+    groupId: GroupId,
+    @description(artifactIdDoc) @fieldNameAliases("artifact_id")
+    artifactId: ArtifactId,
+    @description(versionDoc)
+    version: Version,
+  ) derives Schema:
+    def gav: GroupArtifactVersion = GroupArtifactVersion(groupId, artifactId, version)
+
   @description("A Maven Central artifact version whose documented symbols to list, optionally narrowed by name.")
   case class JavadocSymbolsQuery(
-    @description("The Maven groupId, e.g. \"dev.zio\".")
+    @description(groupIdDoc) @fieldNameAliases("group_id")
     groupId: GroupId,
-    @description("The Maven artifactId, e.g. \"zio_3\".")
+    @description(artifactIdDoc) @fieldNameAliases("artifact_id")
     artifactId: ArtifactId,
-    @description("The artifact version, e.g. \"2.1.9\".")
+    @description(versionDoc)
     version: Version,
     @description("Optional. Only return symbols whose fully-qualified name contains this text (case-insensitive; " +
       "several space-separated terms must all match), e.g. \"PolymorphicTypeValidator\" or \"judge Builder\". " +
@@ -56,11 +81,11 @@ object MCP:
 
   @description("A pointer to one documented page or source file inside an artifact's jar.")
   case class JavadocSymbol(
-    @description("The Maven groupId, e.g. \"dev.zio\".")
+    @description(groupIdDoc) @fieldNameAliases("group_id")
     groupId: GroupId,
-    @description("The Maven artifactId, e.g. \"zio_3\".")
+    @description(artifactIdDoc) @fieldNameAliases("artifact_id")
     artifactId: ArtifactId,
-    @description("The artifact version, e.g. \"2.1.9\".")
+    @description(versionDoc)
     version: Version,
     @description("The relative path/link within the jar, as returned by list_javadoc_symbols or list_source_files.")
     link: String,
@@ -68,17 +93,19 @@ object MCP:
 
   @description("One source file inside an artifact's sources jar, optionally narrowed to a line range or to matching lines.")
   case class SourceFileQuery(
-    @description("The Maven groupId, e.g. \"dev.zio\".")
+    @description(groupIdDoc) @fieldNameAliases("group_id")
     groupId: GroupId,
-    @description("The Maven artifactId, e.g. \"zio_3\".")
+    @description(artifactIdDoc) @fieldNameAliases("artifact_id")
     artifactId: ArtifactId,
-    @description("The artifact version, e.g. \"2.1.9\".")
+    @description(versionDoc)
     version: Version,
     @description("The path of the file within the sources jar, as returned by list_source_files.")
     link: String,
     @description("Optional. First line to return (1-based, inclusive). Omit to start at line 1.")
+    @fieldNameAliases("start_line")
     startLine: Option[Int] = None,
     @description("Optional. Last line to return (1-based, inclusive). Omit to read to the end of the file.")
+    @fieldNameAliases("end_line")
     endLine: Option[Int] = None,
     @description("Optional. Only return lines matching this case-insensitive regex (matched as plain text if it " +
       "is not a valid regex), e.g. \"def apply\" or \"class .*Codec\". At most 500 characters, and matching " +
@@ -89,9 +116,9 @@ object MCP:
 
   @description("A definition to read the source of: a type, a nested type or a member, by fully-qualified name.")
   case class SymbolSourceQuery(
-    @description("The Maven groupId, e.g. \"dev.zio\".")
+    @description(groupIdDoc) @fieldNameAliases("group_id")
     groupId: GroupId,
-    @description("The Maven artifactId, e.g. \"zio-http_3\".")
+    @description(artifactIdDoc) @fieldNameAliases("artifact_id")
     artifactId: ArtifactId,
     @description("Optional. The artifact version, e.g. \"3.11.6\". Omit to use the latest release.")
     version: Option[Version] = None,
@@ -392,15 +419,15 @@ object MCP:
   val getIndexTool = McpTool("get_javadoc_index")
     .description(Descriptions.getIndex)
     .annotations(title = Some("Get javadoc index page"), readOnly = True, destructive = False, idempotent = True, openWorld = True)
-    .handle: (input: GroupArtifactVersion) =>
-      logMcp("get_javadoc_index", input.toString):
+    .handle: (input: ArtifactVersionQuery) =>
+      logMcp("get_javadoc_index", input.gav.toString):
         ZIO.scoped:
-          SymbolSearch.indexJavadocContents(input) *> ApiDocs.index(input)
+          SymbolSearch.indexJavadocContents(input.gav) *> ApiDocs.index(input.gav)
       .mapError(ErrorMessages.entry(ErrorMessages.Jar.Javadoc))
 
   val listJavadocSymbolsTool = McpTool("list_javadoc_symbols")
     .description(Descriptions.listJavadocSymbols)
-    .annotations(title = Some("List documented classes"), readOnly = True, destructive = False, idempotent = True, openWorld = True)
+    .annotations(title = Some("List documented API symbols"), readOnly = True, destructive = False, idempotent = True, openWorld = True)
     .handle: (input: JavadocSymbolsQuery) =>
       logMcp("list_javadoc_symbols", input.toString):
         ZIO.scoped:
@@ -421,10 +448,10 @@ object MCP:
   val listSourceFilesTool = McpTool("list_source_files")
     .description(Descriptions.listSourceFiles)
     .annotations(title = Some("List source files"), readOnly = True, destructive = False, idempotent = True, openWorld = True)
-    .handle: (input: GroupArtifactVersion) =>
-      logMcp("list_source_files", input.toString):
+    .handle: (input: ArtifactVersionQuery) =>
+      logMcp("list_source_files", input.gav.toString):
         ZIO.scoped:
-          Extractor.sourceContents(input)
+          Extractor.sourceContents(input.gav)
       .mapError(ErrorMessages.jar(ErrorMessages.Jar.Sources))
 
   val getSourceFileTool = McpTool("get_source_file")
@@ -484,7 +511,42 @@ object MCP:
         SymbolSearch.search(input.query)
       .mapError(ErrorMessages.search)
 
-  val mcpServer = McpServer("javadocs.dev", "0.0.2")
+  // Handshake identity (initialize / server/discover `serverInfo`), shared with
+  // the MCP Server Card at /.well-known/mcp/server-card.json.
+  object Identity:
+    val title: String = "JavaDoc Central"
+    val description: String =
+      "Browse and read Javadoc/Scaladoc and source for any Maven Central artifact (Java, Kotlin, Scala): " +
+        "resolve versions, list and read rendered API docs, and read library source — all against the live " +
+        "Maven Central catalog, no local build or checkout required."
+    val websiteUrl: String = "https://www.javadocs.dev"
+    val icon: Icon = Icon("https://www.javadocs.dev/favicon.png", Some("image/png"), List("192x192"))
+
+  val serverInfo: Implementation = Implementation(
+    name = "javadocs.dev",
+    version = "0.0.2",
+    title = Some(Identity.title),
+    icons = List(Identity.icon),
+    websiteUrl = Some(Identity.websiteUrl),
+    description = Some(Identity.description),
+  )
+
+  val instructions: String =
+    "Use these tools to read the API docs and source of any Java, Kotlin or Scala library on Maven Central, " +
+      "instead of unzipping jars from a local build cache. " +
+      "1. Find coordinates: search_artifacts takes part of a library name, symbol_to_artifact a class or package name. " +
+      "2. Get a version: get_latest_version (releases only unless includePreReleases is true). " +
+      "3. Read docs: list_javadoc_symbols (pass `filter` with a type name for big libraries), then get_javadoc_symbol " +
+      "with a returned `link`; get_javadoc_index gives an overview. " +
+      "4. Read source: get_symbol_source takes a fully-qualified name (no file path needed); otherwise " +
+      "list_source_files, then get_source_file, using `grep` or startLine/endLine for large files. " +
+      "Pass `link` values exactly as a list tool returned them, for the same version. " +
+      "Error messages say what to try next; one that says Maven Central or javadocs.dev is unavailable or busy is " +
+      "temporary, so retry the same call."
+
+  val mcpServer = McpServer(serverInfo.name, serverInfo.version)
+    .serverInfo(ServerInfoSource(_ => ZIO.succeed(serverInfo)))
+    .instructions(instructions)
     .tool(getLatestTool)
     .tool(getIndexTool)
     .tool(listJavadocSymbolsTool)

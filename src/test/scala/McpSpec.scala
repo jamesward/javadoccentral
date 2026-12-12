@@ -26,6 +26,21 @@ object McpSpec extends ZIOSpecDefault:
       finally
         client.close()
 
+  // The raw initialize result, for the serverInfo fields the Java SDK doesn't model (icons, websiteUrl, description).
+  private def rawInitialize(port: Int): Task[String] =
+    ZIO.scoped:
+      for
+        response <- Client.batched(
+                      Request.post(
+                        URL.decode(s"http://localhost:$port/mcp").toOption.get,
+                        Body.fromString("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"spec","version":"1"}}}"""),
+                      ).addHeader(Header.ContentType(MediaType.application.json))
+                        .addHeader(Header.Accept(MediaType.application.json, MediaType.text.`event-stream`))
+                    )
+        body     <- response.body.asString
+      yield body
+    .provide(Client.default)
+
   private def callTool(client: io.modelcontextprotocol.client.McpSyncClient, name: String, args: java.util.Map[String, Object]): JMcpSchema.CallToolResult =
     client.callTool(JMcpSchema.CallToolRequest(name, args, null))
 
@@ -132,6 +147,48 @@ object McpSpec extends ZIOSpecDefault:
             toolList.find(_.name() == "search_artifacts").exists(_.outputSchema().toString.contains("The Maven groupId")),
             toolList.find(_.name() == "list_source_files").exists(_.outputSchema().toString.contains("Uncompressed size in bytes")),
           )
+      ,
+
+      // --- handshake metadata ---
+      test("initialize advertises title, description, website, icon and instructions"):
+        for
+          port   <- Server.install(Web.appWithMiddleware)
+          result <- withClient(port)(client => (client.getServerInfo, client.getServerInstructions))
+          (info, instructions) = result
+          raw    <- rawInitialize(port)
+        yield assertTrue(
+          info.name() == "javadocs.dev",
+          info.version() == "0.0.2",
+          info.title() == "JavaDoc Central",
+          instructions.contains("get_symbol_source"),
+          raw.contains("\"description\":\"Browse and read Javadoc/Scaladoc"),
+          raw.contains("\"websiteUrl\":\"https://www.javadocs.dev\""),
+          raw.contains("\"icons\":[{\"src\":\"https://www.javadocs.dev/favicon.png\",\"mimeType\":\"image/png\",\"sizes\":[\"192x192\"]}]"),
+          raw.contains("\"tools\":"),
+        )
+      ,
+
+      // --- snake_case argument names ---
+      test("tools also accept the snake_case spelling of camelCase arguments"):
+        for
+          port <- Server.install(Web.appWithMiddleware)
+          (latest, sources, range) <- withClient(port): client =>
+            (
+              resultText(callTool(client, "get_latest_version", java.util.Map.of[String, Object](
+                "group_id", "io.netty", "artifact_id", "netty-codec", "include_pre_releases", java.lang.Boolean.TRUE))),
+              resultText(callTool(client, "list_source_files", java.util.Map.of[String, Object](
+                "group_id", javaGroupId, "artifact_id", javaArtifactId, "version", javaVersion))),
+              resultText(callTool(client, "get_source_file", java.util.Map.of[String, Object](
+                "group_id", "com.jamesward", "artifact_id", "zio-mavencentral_3", "version", "0.12.0",
+                "link", "com/jamesward/zio_mavencentral/MavenCentral.scala",
+                "start_line", Integer.valueOf(1), "end_line", Integer.valueOf(3)))),
+            )
+        yield assertTrue(
+          latest.contains("\"result\":\"5."), // a 5.x pre-release, so include_pre_releases was read
+          sources.contains(".java"),
+          range.linesIterator.next().startsWith("Lines 1-3 of "),
+        )
+      @@ MavenCentralRetry.aspect
       ,
 
       // --- get_latest_version ---

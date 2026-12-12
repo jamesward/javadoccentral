@@ -673,9 +673,9 @@ object Web:
     schema = "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
     name = "dev.javadocs/javadoc-central",
     version = "1.0.0",
-    title = "JavaDoc Central",
-    description = "Browse and read Javadoc/Scaladoc and source for any Maven Central artifact (Java, Kotlin, Scala): resolve versions, list and read rendered API docs, and read library source — all against the live Maven Central catalog, no local build or checkout required.",
-    websiteUrl = "https://www.javadocs.dev",
+    title = MCP.Identity.title,
+    description = MCP.Identity.description,
+    websiteUrl = MCP.Identity.websiteUrl,
     remotes = List(McpRemote("streamable-http", "https://www.javadocs.dev/mcp")),
   )
 
