@@ -467,8 +467,16 @@ object AppSpec extends ZIOSpecDefault:
         verifyResp <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / ".well-known" / "manufact-verification.txt")).addHeader(ff))
         verifyBody <- verifyResp.body.asString
 
+        policyResp <- Web.appWithMiddleware.runZIO(Request.get(URL(Path.root / "privacy")).addHeader(ff))
+        policyBody <- policyResp.body.asString
+
       yield
         assertTrue(
+          policyResp.status.isSuccess,
+          policyBody.contains("<h1>Privacy policy</h1>"),
+          policyBody.contains("Heroku Managed Inference"),
+          policyBody.contains("""href="/privacy""""),          // footer link, on every page
+          linkHeader.exists(_.contains("""</privacy>; rel="privacy-policy"""")),
           verifyResp.status.isSuccess,
           verifyBody == "manufact-verification=193a56a6341d9ea90b7786287d001036552410d7",
           // (1) Content Signals declared in robots.txt -> reaches "Bot-Aware"

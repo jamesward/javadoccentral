@@ -1036,6 +1036,7 @@ object Web:
       getOrHead / "favicon.ico" -> Handler.fromResource("favicon.ico").orDie,
       getOrHead / "favicon.png" -> Handler.fromResource("favicon.png").orDie,
       getOrHead / "robots.txt" -> robots.toHandler,
+      getOrHead / "privacy" -> Response.html(UI.page("Privacy policy", UI.privacyPolicy)).toHandler,
       getOrHead / "SKILL.md" -> skillMarkdown.toHandler,
       getOrHead / "llms.txt" -> llmsTxt,
       getOrHead / "llms" / groupId -> Handler.fromFunctionHandler[(MavenCentral.GroupId, Request)](llmsGroup),

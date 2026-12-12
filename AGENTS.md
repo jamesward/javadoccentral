@@ -132,6 +132,17 @@ cache." When editing them, keep the agent-steering posture:
   terse-and-ambiguous when the cost of an agent picking the wrong path
   is "shells out for several tool calls and burns context."
 
+## Privacy policy
+
+`/privacy` (`UI.privacyPolicy`) states what the service logs and where data
+goes: request log fields, Heroku Logplex (1,500 lines), the heroku-ops drain
+(no store), Heroku Managed Inference for AI search, no cookies or analytics, a
+database of Maven data only. When a change alters any of that (a new log field,
+a cookie, a new third party, storing something about visitors), update the page
+and its "Last updated" date in the same change. It is linked from the footer
+and advertised as `rel="privacy-policy"` (RFC 6903) in `UI.discoveryLinks`.
+There's no registered well-known URI for privacy policies.
+
 ## MCP handshake metadata and argument names
 
 - `MCP.serverInfo` (title, description, `websiteUrl`, the 192px `/favicon.png`

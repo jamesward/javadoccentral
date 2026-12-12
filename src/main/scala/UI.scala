@@ -30,6 +30,8 @@ object UI:
       ),
       span(" MCP server (Streamable HTTP): "),
       code("https://www.javadocs.dev/mcp"),
+      span(" · "),
+      a(href := "/privacy", styleAttr := "color: #000000;", "Privacy"),
     )
   )
 
@@ -43,6 +45,7 @@ object UI:
     ("mcp-server-card", "/.well-known/mcp/server-card.json", None),
     ("agent-skills", "/.well-known/agent-skills/index.json", None),
     ("sitemap", "/sitemap.xml", None),
+    ("privacy-policy", "/privacy", None), // RFC 6903
   )
 
   private val discoveryLinkTags: Seq[Html] =
@@ -371,6 +374,64 @@ object UI:
   // Rendered when a human opens /mcp in a browser (Accept: text/html). MCP
   // clients issue their GET with `Accept: text/event-stream` and still get the
   // spec-permitted 405, so this page never interferes with the protocol.
+  // Served at /privacy. Each statement is what the code and the Heroku setup do;
+  // keep it in step with them (AGENTS.md, "Privacy policy").
+  val privacyPolicy: Html =
+    div(
+      p(em("Last updated: December 11, 2026")),
+      p(
+        "javadocs.dev shows the documentation and source code of libraries published to Maven Central, ",
+        "on web pages, a REST API and an MCP server. It is run by James Ward. It has no accounts, sets no ",
+        "cookies, and has no analytics or advertising.",
+      ),
+      h2("What is logged"),
+      p("Each request is logged with:"),
+      ul(
+        li("the time, and your IP address (including the ", code("X-Forwarded-For"), " header)"),
+        li("the method and URL, including search terms and any API parameters in it"),
+        li("the ", code("User-Agent"), " and ", code("Accept"), " headers"),
+        li("the response status, size and duration"),
+        li("for MCP requests, the tool called with its arguments, and the client name and version your MCP client sends"),
+      ),
+      p(
+        "These logs are used to run the service: to find and fix problems, and to protect it from abuse, ",
+        "such as limiting how many new libraries one IP address can fetch in a few minutes. They are not ",
+        "sold or published.",
+      ),
+      h2("Where data goes"),
+      ul(
+        li(
+          "javadocs.dev runs on ", a(href := "https://www.heroku.com/", "Heroku"), " (Salesforce). Its logs ",
+          "pass through Heroku's log service, which keeps the most recent 1,500 lines, and are sent to a ",
+          "monitoring app on Heroku, run by the same operator, that keeps no logs (only counts, in memory). ",
+          "When investigating a problem, the operator may read recent logs, including with AI coding agents.",
+        ),
+        li(
+          "When a class or package search finds nothing in the site's index, the search text is sent to ",
+          a(href := "https://devcenter.heroku.com/articles/heroku-inference", "Heroku Managed Inference"),
+          " (an Anthropic Claude model) to suggest libraries. Your IP address is not sent.",
+        ),
+        li(
+          "Libraries are fetched from Maven Central by the server, so Maven Central doesn't see your IP address.",
+        ),
+        li(
+          "The database holds only data read from Maven Central (a search index and caches), nothing about visitors.",
+        ),
+      ),
+      p("Rate limits are counted in memory and forgotten when the server restarts."),
+      h2("Documentation from libraries"),
+      p(
+        "Javadoc and Scaladoc pages are served as their publishers built them. Some include their own ",
+        "scripts or links to other sites, which have their own privacy policies.",
+      ),
+      h2("Questions and changes"),
+      p(
+        "Ask questions or request changes in an issue at ",
+        a(href := "https://github.com/jamesward/javadoccentral/issues", "github.com/jamesward/javadoccentral"),
+        ". Changes to this policy are made in that repository, so its history shows every version.",
+      ),
+    )
+
   val mcpSetup: Html =
     div(
       p(
