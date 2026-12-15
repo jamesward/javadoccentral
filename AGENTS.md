@@ -540,7 +540,7 @@ so keep it free of this app's types. In short:
   machine: one parallel filter, then a straight `latest → index` in a daemon.
 - Draw the topology in the machine's scaladoc.
 - Machines: `SymbolSearch.Indexing`, `.Resolution`, `.NameSearch`,
-  `Extractor.Detection`, `Web.ArtifactPage`, `Web.VersionPage`, `ApiDocs`,
+  `Extractor.Detection`, `Web.ArtifactPage`, `Web.VersionPage`, `Web.LatestPage`, `ApiDocs`,
   `SymbolSource.Lookup`. Single-step
   handlers (one fetch plus error mapping) stay plain ZIO.
 - Test a machine through its public `machine`/`run` only. Produce hard-to-reach

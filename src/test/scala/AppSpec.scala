@@ -352,6 +352,35 @@ object AppSpec extends ZIOSpecDefault:
           body == """{"version":"0.0.15"}""",
         )
     @@ MavenCentralRetry.aspect
+    , test("a page under latest redirects to the same page in the newest version"):
+      val forwardedForHeader = Header.Custom("X-Forwarded-For", "192.168.1.100")
+      val ga = MavenCentral.GroupArtifact(MavenCentral.GroupId("org.webjars"), MavenCentral.ArtifactId("webjars-locator-core"))
+      def get(url: URL) = Web.appWithMiddleware.runZIO(Request.get(url).addHeader(forwardedForHeader))
+      val latestPath = Path.root / "org.webjars" / "webjars-locator-core" / "latest"
+      for
+        newest     <- Extractor.latest(ga)
+        page       <- get(URL(latestPath / "org" / "webjars" / "package-summary.html", queryParams = QueryParams("x" -> "1")))
+        markdown   <- Web.appWithMiddleware.runZIO(Request.get(URL(latestPath / "org" / "webjars" / "package-summary.html")).addHeader(forwardedForHeader).addHeader(Header.Accept(MediaType.text.markdown)))
+        missing    <- get(URL(latestPath / "no" / "such" / "Page.html"))
+        // No javadoc jar at all: the version page explains.
+        noJavadoc  <- get(URL(Path.root / "com.jamesward" / "travis-central-test" / "latest" / "Foo.html"))
+        noArtifact <- get(URL(Path.root / "com.jamesward" / "asdfqwerzzxcv" / "latest" / "Foo.html"))
+      yield
+        val versioned = Path.root / "org.webjars" / "webjars-locator-core" / newest.toString
+        assertTrue(
+          page.status.isRedirection,
+          page.headers.get(Header.Location).exists(_.url.path == versioned / "org" / "webjars" / "package-summary.html"),
+          page.headers.get(Header.Location).exists(_.url.queryParams.getAll("x") == Chunk("1")),
+          page.header(Header.CacheControl).forall(!_.renderedValue.contains("immutable")),
+          markdown.headers.get(Header.Location).exists(_.url.path == versioned / "org" / "webjars" / "package-summary.html"),
+          missing.status.isRedirection,
+          missing.headers.get(Header.Location).exists(_.url.path == versioned),
+          noJavadoc.status.isRedirection,
+          noJavadoc.headers.get(Header.Location).exists(_.url.path == Path.decode("/com.jamesward/travis-central-test/0.0.15")),
+          noArtifact.status.isRedirection,
+          noArtifact.headers.get(Header.Location).exists(_.url.path == Path.decode("/com.jamesward/asdfqwerzzxcv")),
+        )
+    @@ MavenCentralRetry.aspect
     , test("probe paths get a 404, then the client is blocked"):
       // Its own IP: the guard flags it, and the suite shares one guard.
       val prober = Header.Custom("X-Forwarded-For", "192.168.1.200")

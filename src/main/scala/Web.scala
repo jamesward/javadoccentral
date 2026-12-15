@@ -306,6 +306,73 @@ object Web:
         case NoSuchArtifact(gav) =>
           Response.redirect(URL(gav.groupId / gav.artifactId)) // todo: message
 
+  /**
+   * Where a page under `latest` (`/{groupId}/{artifactId}/latest/{path}`) redirects, as a
+   * [[StateMachine]], so a project can link to a class without updating the version at every
+   * release (#292):
+   * {{{
+   * Open ──▶ Resolved ──▶ ToPage       (the same path in the newest version)
+   *   │         ├──▶ ToVersion          (that version has no such page: its index instead)
+   *   │         ├──(error: upstream unavailable)──▶ Unavailable
+   *   │         └──(error: too many jar fetches)──▶ Busy
+   *   ├──▶ NoSuchArtifact               (its artifact page explains)
+   *   └──(error: latest unavailable)──▶ Unavailable
+   * }}}
+   * The page is looked up in the newest version's javadoc jar, which the redirected request
+   * reads anyway. A page read from the sources (`source-docs/…`) isn't a jar entry, so it
+   * redirects as is. Every failure is an error edge, so the machine can't fail.
+   */
+  object LatestPage:
+    /** The requested page and query: the machine's input. */
+    case class Open(ga: MavenCentral.GroupArtifact, path: Path, query: QueryParams)
+    /** The newest version is known: does it have the page? */
+    private case class Resolved(gav: MavenCentral.GroupArtifactVersion, path: Path, query: QueryParams)
+
+    case class ToPage private[LatestPage] (gav: MavenCentral.GroupArtifactVersion, path: Path, query: QueryParams)
+    case class ToVersion private[LatestPage] (gav: MavenCentral.GroupArtifactVersion)
+    case class NoSuchArtifact private[LatestPage] (ga: MavenCentral.GroupArtifact)
+    case class Unavailable private[LatestPage] (ga: MavenCentral.GroupArtifact)
+    /** javadocs.dev is fetching too many other jars to fetch this one now. */
+    case class Busy private[LatestPage] (gav: MavenCentral.GroupArtifactVersion)
+
+    type Target = ToPage | ToVersion | NoSuchArtifact | Unavailable | Busy
+
+    type Env = Extractor.LatestCache & Extractor.JavadocCache & Client & MavenCentralRepo
+
+    private def resolve(open: Open): ZIO[Extractor.LatestCache, Nothing, Resolved | NoSuchArtifact | Unavailable] =
+      ZIO.serviceWithZIO[Extractor.LatestCache](_.cache.get(open.ga))
+        .map(latest => Resolved(MavenCentral.GroupArtifactVersion(open.ga.groupId, open.ga.artifactId, latest), open.path, open.query))
+        .catchAll:
+          case _: Extractor.LatestUnavailable                                                   => ZIO.succeed(Unavailable(open.ga))
+          case _: (MavenCentral.GroupIdOrArtifactIdNotFoundError | Extractor.LatestNotFound) => ZIO.succeed(NoSuchArtifact(open.ga))
+
+    private def find(resolved: Resolved): ZIO[Extractor.JavadocCache & Client & MavenCentralRepo, Nothing, ToPage | ToVersion | Unavailable | Busy] =
+      val Resolved(gav, path, query) = resolved
+      if SourceDocs.idOf(path.toString).isDefined then ZIO.succeed(ToPage(gav, path, query))
+      else
+        Extractor.javadocJar(gav).flatMap(_.hasEntry(path.toString.takeWhile(_ != '#')))
+          .map(found => if found then ToPage(gav, path, query) else ToVersion(gav))
+          .catchAll:
+            case _: JarCache.UpstreamUnavailableError                             => ZIO.succeed(Unavailable(gav.noVersion))
+            case _: Extractor.JarBusy                                             => ZIO.succeed(Busy(gav))
+            case _: MavenCentral.NotFoundError | _: JarCache.UpstreamCorruptError => ZIO.succeed(ToVersion(gav))
+
+    val machine: StateMachine[Env, Nothing, Open, Target] =
+      StateMachine.step(resolve)
+        .on[Resolved, NoSuchArtifact | Unavailable](StateMachine.step(find))
+        .named("latest-page")
+
+    def run(ga: MavenCentral.GroupArtifact, path: Path, query: QueryParams): ZIO[Env, Nothing, Target] =
+      machine.run(Open(ga, path, query)).mapError(_.error)
+
+    def render(target: Target): Response =
+      target match
+        case ToPage(gav, path, query) => Response.redirect(URL(gav.toPath ++ path, queryParams = query))
+        case ToVersion(gav)           => Response.redirect(URL(gav.toPath))
+        case NoSuchArtifact(ga)       => Response.redirect(URL(ga.toPath))
+        case Unavailable(_)           => upstreamUnavailable
+        case Busy(_)                  => busy
+
   /** A version's symbol listing as markdown (`/llms/{g}/{a}/{v}`, and `/{g}/{a}/{v}` asked for
    *  markdown). With no symbols it says so and points at the sources, instead of an empty list. */
   def symbolsMarkdown(gav: MavenCentral.GroupArtifactVersion, contents: Set[Extractor.Content]): String =
@@ -590,6 +657,8 @@ object Web:
     trailingSlashRedirect(request).map(_.toHandler).getOrElse:
       if path.isEmpty then
         withVersion(groupId, artifactId, version, request)
+      else if version == MavenCentral.Version.latest then
+        Handler.fromZIO(LatestPage.run(MavenCentral.GroupArtifact(groupId, artifactId), path, request.url.queryParams).map(LatestPage.render))
       else
         withFile(groupId, artifactId, version, path, request)
 
