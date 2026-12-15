@@ -85,7 +85,9 @@ This is a **server** project (Heroku). Build plugins: sbt-native-packager
 Skills are extracted (git-ignored) into `.kiro/skills/` with
 `./sbta extractSkillsJars`. Read the relevant `SKILL.md` files before working:
 
-- `zen-of-projects` — project conventions and the maintenance routine.
+- `zen-of-projects` — project conventions.
+- `zen-of-maintenance` — the maintenance and incident routines and the
+  `.factory/MAINTENANCE.md` bootstrap.
 - For Scala 3 and ZIO code (writing or reviewing it), follow `zen-of-scala`
   (matches the Coding Style below).
 - For design, domain modeling, effects and testing strategy, follow
@@ -93,7 +95,7 @@ Skills are extracted (git-ignored) into `.kiro/skills/` with
 
 ### Maintenance routine
 
-`.factory/MAINTENANCE.md` is the zen-of-projects bootstrap. A scheduled Claude
+`.factory/MAINTENANCE.md` is the zen-of-maintenance bootstrap. A scheduled Claude
 Code routine runs it (the schedule is set outside the repo, in the routine);
 heroku-ops also fires it for production incidents.
 
