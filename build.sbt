@@ -13,9 +13,9 @@ val _javaCheck: Unit = require(sys.props("java.specification.version").toInt >= 
 lazy val root = (project in file(".")).enablePlugins(JavaAppPackaging)
   //.dependsOn(RootProject(zioHttpMcpGit), RootProject(zioMavenCentralGit))
 
-val zioVersion = "2.1.27"
+val zioVersion = "2.1.28"
 
-val flywayVersion = "13.13.0"
+val flywayVersion = "13.14.0"
 
 // Hack Alert: This is the default when not in buildpacks (i.e. `default`)
 // In buildpacks it is javadoccentral which puts it alphabetically after dev.zio.zio-constraintless_3-0.3.1.jar
@@ -58,7 +58,7 @@ scalaVersion := "3.10.1"
 
 // SkillsJars
 skillsJarsOutputDir := Some(file(".kiro/skills"))
-libraryDependencies += "com.jamesward" % "skills" % "0.0.31" % Skills
+libraryDependencies += "com.jamesward" % "skills" % "0.0.33" % Skills
 
 libraryDependencies ++= Seq(
   "dev.zio" %% "zio"                   % zioVersion,
@@ -76,7 +76,7 @@ libraryDependencies ++= Seq(
 
   // Symbol index: Postgres (pg_trgm) via magnum, schema managed by Flyway
   // (`bin/flyway-migrate` runs in Heroku's release phase, see Procfile).
-  "dev.cheleb"      %% "zio-magnum"                 % "4.2.1",
+  "dev.cheleb"      %% "zio-magnum"                 % "4.2.2",
   "com.augustnagro" %% "magnumpg"                   % "2.0.0",
   "com.zaxxer"       % "HikariCP"                   % "7.1.0",
   "org.flywaydb"     % "flyway-core"                % flywayVersion,
@@ -100,8 +100,8 @@ libraryDependencies ++= Seq(
   "dev.zio" %% "zio-test-sbt"       % zioVersion % Test,
   "com.dimafeng" %% "testcontainers-scala-postgresql" % "0.44.1" % Test,
 
-  "io.modelcontextprotocol.sdk" % "mcp-core"           % "2.2.0" % Test,
-  "io.modelcontextprotocol.sdk" % "mcp-json-jackson2"  % "2.2.0" % Test,
+  "io.modelcontextprotocol.sdk" % "mcp-core"           % "2.2.1" % Test,
+  "io.modelcontextprotocol.sdk" % "mcp-json-jackson2"  % "2.2.1" % Test,
 )
 
 libraryDependencies ++= Seq(
