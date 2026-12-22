@@ -113,7 +113,7 @@ libraryDependencies ++= Seq(
 // against (0.10.6): rezilience minor releases aren't binary compatible.
 libraryDependencies += "nl.vroste" %% "rezilience" % "0.10.6"
 
-libraryDependencies += "com.jamesward" %% "zio-http-guard" % "0.4.0"
+libraryDependencies += "com.jamesward" %% "zio-http-guard" % "0.4.1"
 
 Compile / packageDoc / publishArtifact := false
 
