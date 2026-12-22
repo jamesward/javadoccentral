@@ -15,7 +15,7 @@ lazy val root = (project in file(".")).enablePlugins(JavaAppPackaging)
 
 val zioVersion = "2.1.28"
 
-val flywayVersion = "13.14.0"
+val flywayVersion = "13.15.0"
 
 // Hack Alert: This is the default when not in buildpacks (i.e. `default`)
 // In buildpacks it is javadoccentral which puts it alphabetically after dev.zio.zio-constraintless_3-0.3.1.jar
@@ -76,7 +76,7 @@ libraryDependencies ++= Seq(
 
   // Symbol index: Postgres (pg_trgm) via magnum, schema managed by Flyway
   // (`bin/flyway-migrate` runs in Heroku's release phase, see Procfile).
-  "dev.cheleb"      %% "zio-magnum"                 % "4.2.2",
+  "dev.cheleb"      %% "zio-magnum"                 % "4.3.0",
   "com.augustnagro" %% "magnumpg"                   % "2.0.0",
   "com.zaxxer"       % "HikariCP"                   % "7.1.0",
   "org.flywaydb"     % "flyway-core"                % flywayVersion,
@@ -89,7 +89,7 @@ libraryDependencies ++= Seq(
 
   // Source-derived docs when a library publishes no (or an empty) javadoc jar
   // (`SourceDocs`). Parsers only: neither compiles, resolves or runs the code.
-  "com.github.javaparser" % "javaparser-core" % "3.28.2",
+  "com.github.javaparser" % "javaparser-core" % "3.29.0",
   // Kotlin: the compiler's own parser (PSI), parse-only (`KotlinSource`).
   "org.jetbrains.kotlin" % "kotlin-compiler-embeddable" % "2.5.0",
   // Renders their stored markdown on the browse pages (`SourceDocsPages`), HTML escaped.
