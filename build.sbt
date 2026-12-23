@@ -106,7 +106,7 @@ libraryDependencies ++= Seq(
 
 libraryDependencies ++= Seq(
   "com.jamesward" %% "zio-http-mcp"     % "0.16.2",
-  "com.jamesward" %% "zio-mavencentral" % "0.20.0",
+  "com.jamesward" %% "zio-mavencentral" % "0.21.0",
 )
 
 // Used directly for bulkheads. Keep on the version zio-mavencentral is built

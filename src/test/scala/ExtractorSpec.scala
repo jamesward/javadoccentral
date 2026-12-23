@@ -20,8 +20,8 @@ object ExtractorSpec extends ZIOSpecDefault:
    */
   private def expectedJavaFqns(handle: JarCache.JarHandle): ZIO[Any, Nothing, Set[String]] =
     for
-      listing      <- handle.readEntryString("element-list")
-        .orElse(handle.readEntryString("package-list"))
+      listing      <- handle.readEntryString("element-list", Extractor.maxIndexBytes)
+        .orElse(handle.readEntryString("package-list", Extractor.maxIndexBytes))
         .orElseSucceed("")
       packages     = parsePackageList(listing)
       classEntries <- handle.filterEntryNames { name =>
