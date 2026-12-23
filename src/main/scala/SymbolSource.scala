@@ -3,6 +3,7 @@ import SourceLocations.Location
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.pg.PgCodec.given
 import com.augustnagro.magnum.ziomagnum.*
+import com.jamesward.zio_mavencentral.JarCache
 import com.jamesward.zio_mavencentral.MavenCentral.GroupArtifactVersion
 import zio.*
 import zio.json.*
@@ -103,7 +104,11 @@ object SymbolSource:
       for
         handle <- Extractor.sourcesJar(matched.gav)
         files  <- ZIO.foreach(matched.definitions.map(_.path).distinct): path =>
-                    handle.readEntryString(path).orElseFail(Extractor.JavadocFileNotFound(matched.gav, path))
+                    Extractor.readEntryText(handle, path, Extractor.maxEntryBytes)
+                      .catchAll {
+                        case tooBig: JarCache.UpstreamCorruptError => ZIO.fail(tooBig)
+                        case _: JarCache.JarEntryNotFound          => ZIO.fail(Extractor.JavadocFileNotFound(matched.gav, path))
+                      }
                       .zipWith(inFile(matched.gav, path))((text, defs) => path -> (text.linesIterator.toVector, defs))
         byPath = files.toMap
       yield
