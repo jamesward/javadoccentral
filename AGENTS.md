@@ -226,7 +226,10 @@ Evals of agents using this server (Spring AI agents on gpt-oss-120b, see the
   zio-mavencentral now sorts with Maven's `ComparableVersion` and `latest` skips
   pre-releases by default. The web UI (`/latest`, badges, `LatestCache`) always
   uses that default; `get_latest_version` / `/api/latest-version` accept
-  `includePreReleases` so an agent can opt in.
+  `includePreReleases` so an agent can opt in, and `versionPrefix` (#287) for the
+  newest version within a line (`3.9.` → the newest 3.9 patch; a prefix ending in
+  a digit ends a number, so `3.9` doesn't match `3.90`), which maintenance routines
+  needed for Scala LTS patches and held-back majors (`MavenCache.latestInLine`).
 - Descriptions now say what agents got wrong: pre-releases need opting in; the
   same artifactId can live under several groupIds (Jackson 2 vs 3); a class name
   can resolve to several artifacts (a Java and a Scala `JevJudge`).

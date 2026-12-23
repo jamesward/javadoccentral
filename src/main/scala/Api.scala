@@ -34,6 +34,7 @@ object Api:
       .query[GroupId]("groupId")
       .query[ArtifactId]("artifactId")
       .query[Option[Boolean]]("includePreReleases")
+      .query[Option[String]]("versionPrefix")
       .out[Version]
       .outError[ApiError](Status.NotFound)
       .??(Doc.p(MCP.Descriptions.getLatest))
@@ -122,9 +123,10 @@ object Api:
   // ---- Implementations (call the same Extractor/SymbolSearch logic as MCP) ----
 
   private val latestRoute =
-    latestEndpoint.implement: (input: (GroupId, ArtifactId, Option[Boolean])) =>
-      val (g, a, includePreReleases) = input
-      MavenCache.latest(GroupArtifact(g, a), includePreReleases.getOrElse(false)).mapError(apiError(ErrorMessages.latest))
+    latestEndpoint.implement: (input: (GroupId, ArtifactId, Option[Boolean], Option[String])) =>
+      val (g, a, includePreReleases, versionPrefix) = input
+      MavenCache.latestInLine(GroupArtifact(g, a), includePreReleases.getOrElse(false), versionPrefix.getOrElse(""))
+        .mapError(apiError(ErrorMessages.latestInLine))
 
   private val indexRoute =
     indexEndpoint.implement: (input: (GroupId, ArtifactId, Version)) =>
