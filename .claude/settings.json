@@ -2,6 +2,7 @@
   "enabledMcpjsonServers": [
     "sbta",
     "mcpjam",
-    "heroku-ops"
+    "heroku-ops",
+    "skills"
   ]
 }

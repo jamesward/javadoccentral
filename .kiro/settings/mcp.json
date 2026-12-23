@@ -15,6 +15,10 @@
     "heroku-ops": {
       "type": "http",
       "url": "https://jw-heroku-ops-bd1ee276f8be.herokuapp.com/mcp"
+    },
+    "skills": {
+      "type": "http",
+      "url": "https://www.skillsjars.com/mcp?skill=com.jamesward:skills"
     }
   }
 }
