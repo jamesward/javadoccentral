@@ -922,8 +922,11 @@ mirroring the last two (`get_latest_version`, `get_symbol_source`). It costs onl
 when `MavenCache` would wait on Maven Central (`MavenCache.versionsLookup` /
 `listingLookup`: no row and no remembered "not found", a versions row past
 `metadataMaxStale`, a listing that lacks the wanted artifact and is past
-`unknownArtifactRefresh`), so cached names stay free; one indexed Postgres query or
-two per such request is the price. Before it, a client asking for random names
+`unknownArtifactRefresh`), so cached names stay free. The lookup is one indexed
+Postgres query or two; the guard remembers a "cached" answer in memory for
+`JavadocsGuard.metadataCachedFor` (1 minute), so a hot name (a README badge, a build
+tool's `latest-version`) costs the 5-connection pool one lookup a minute, not one per
+request. Misses are never remembered, so random names can't grow the memo. Before it, a client asking for random names
 spent repo1's one 20/s budget (each name 1–2 repo1 requests, "not found" cached
 for an hour), so everyone else's metadata came from GCS (up to a day stale),
 `dev.zio`'s listing failed on GCS's 10 s cap, and what only repo1 can confirm

@@ -231,6 +231,33 @@ object JavadocsGuard:
               case Lookup.Upstream => ZIO.succeed(true)
               case Lookup.NotFound => MavenCache.listingLookup(ga.groupId, Some(ga.artifactId)).map(_ == Lookup.Upstream)
 
+  /**
+   * How long the guard remembers that a lookup is cached, so a hot name (a README badge, a build
+   * tool's `latest-version`) costs Postgres one lookup a minute instead of one or two per request
+   * from a 5-connection pool. A row that goes stale within the minute is still treated as cached
+   * until it ends; that's at most a minute of repo1 reads outside the budget per name.
+   */
+  val metadataCachedFor: Duration = 1.minute
+
+  /**
+   * [[isMetadataMiss]] with a memo of its `false` answers ("cached") for [[metadataCachedFor]].
+   * Only cached names enter it, never misses, so a client asking for random names can't grow it
+   * beyond what the budget lets it fetch; a sweep drops expired entries every minute.
+   */
+  private def memoizedMiss(cache: MavenCache): ZIO[Scope, Nothing, Metadata => UIO[Boolean]] =
+    for
+      cached <- zio.concurrent.ConcurrentMap.empty[Metadata, Long]
+      ttl     = metadataCachedFor.toNanos
+      _      <- (Clock.nanoTime.flatMap(now => cached.removeIf((_, until) => until <= now)))
+                  .repeat(Schedule.spaced(1.minute)).forkScoped
+    yield metadata =>
+      Clock.nanoTime.flatMap: now =>
+        cached.get(metadata).flatMap:
+          case Some(until) if until > now => ZIO.succeed(false)
+          case _ =>
+            isMetadataMiss(metadata).provideEnvironment(ZEnvironment(cache)).tap: miss =>
+              cached.put(metadata, now + ttl).unless(miss)
+
   val metadataMissName: DetectorName = DetectorName("metadata-miss")
   val metadataMissReason: Reason     = Reason("metadata-miss")
 
@@ -278,7 +305,8 @@ object JavadocsGuard:
         // One budget for browse pages, `/llms`, `/api` and MCP tool calls.
         newKeys     = Detector(perKey.name, (request, client) => mcpAsApi(request).flatMap(perKey.check(_, client)))
         mdSettings <- ZIO.config(NewKeyPerClient.settings("GUARD_METADATA", metadataDefaults))
-        perMd      <- NewKeyPerClient.make(mdSettings, metadata, isMetadataMiss(_).provideEnvironment(ZEnvironment(cache)), ClientKey.crawlerOrIp())
+        isMiss     <- memoizedMiss(cache)
+        perMd      <- NewKeyPerClient.make(mdSettings, metadata, isMiss, ClientKey.crawlerOrIp())
         // The same routes and MCP tools, for what they read before any jar.
         mdMisses    = renamed(Detector(perMd.name, (request, client) => mcpAsApi(request).flatMap(perMd.check(_, client))), metadataMissName, metadataMissReason)
         guard      <- Guard.make(
