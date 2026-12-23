@@ -40,9 +40,9 @@ object SourceDocsFallbackSpec extends ZIOSpecDefault:
   private def jsonLinks(body: String): List[String] =
     body.fromJson[List[Json.Obj]].toOption.toList.flatten.flatMap(_.get("link").flatMap(_.asString))
 
-  private val suiteGuard: ZLayer[Extractor.JavadocCache & Extractor.SourcesCache, Config.Error, Guard] =
+  private val suiteGuard: ZLayer[Extractor.JavadocCache & Extractor.SourcesCache & MavenCache, Config.Error, Guard] =
     ZLayer.scopedEnvironment:
-      ZIO.withConfigProvider(ConfigProvider.fromMap(Map("GUARD_NEW_KEYS_PER_CLIENT" -> "10000")).orElse(ConfigProvider.defaultProvider)):
+      ZIO.withConfigProvider(ConfigProvider.fromMap(Map("GUARD_NEW_KEYS_PER_CLIENT" -> "10000", "GUARD_METADATA_NEW_KEYS_PER_CLIENT" -> "10000")).orElse(ConfigProvider.defaultProvider)):
         JavadocsGuard.layer.build
 
   private def withMcpClient[A](port: Int)(f: io.modelcontextprotocol.client.McpSyncClient => A): Task[A] =

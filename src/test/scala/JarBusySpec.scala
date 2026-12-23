@@ -92,9 +92,9 @@ object JarBusySpec extends ZIOSpecDefault:
     SourceDocsStore.layer,
     MockInference.layer,
     ZLayer.scopedEnvironment(
-      ZIO.withConfigProvider(ConfigProvider.fromMap(Map("GUARD_NEW_KEYS_PER_CLIENT" -> "10000")).orElse(ConfigProvider.defaultProvider)):
+      ZIO.withConfigProvider(ConfigProvider.fromMap(Map("GUARD_NEW_KEYS_PER_CLIENT" -> "10000", "GUARD_METADATA_NEW_KEYS_PER_CLIENT" -> "10000")).orElse(ConfigProvider.defaultProvider)):
         JavadocsGuard.layer.build
-    ) : ZLayer[Extractor.JavadocCache & Extractor.SourcesCache, Config.Error, Guard],
+    ) : ZLayer[Extractor.JavadocCache & Extractor.SourcesCache & MavenCache, Config.Error, Guard],
     App.symbolSearchGuardLayer,
     Scope.default,
   ) @@ TestAspect.withLiveClock @@ TestAspect.timeout(2.minutes)
