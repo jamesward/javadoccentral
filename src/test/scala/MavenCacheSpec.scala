@@ -218,6 +218,34 @@ object MavenCacheSpec extends ZIOSpecDefault:
           count == 1,
         )
     },
+    test("lookups say, without asking upstream, which reads would wait on Maven Central (the guard's metadata-miss)") {
+      import MavenCache.Lookup
+      val group   = GroupId("com.foo")
+      val missing = GroupArtifact(GroupId("com.foo"), ArtifactId("missing"))
+      for
+        fakes        <- ZIO.service[Fakes]
+        _            <- clearDb
+        uncached     <- MavenCache.versionsLookup(ga) <*> MavenCache.listingLookup(group, None)
+        _            <- fakes.set("repo1")((p, r) => if p == metadataPath then Response.text(metadata("1.0")) else listing("bar")(p, r))
+        _            <- MavenCache.versions(ga) *> MavenCache.versions(missing).exit *> MavenCache.artifacts(group)
+        _            <- fakes.clearSeen
+        cached       <- MavenCache.versionsLookup(ga) <*> MavenCache.versionsLookup(missing) <*> MavenCache.listingLookup(group, None)
+        listed       <- MavenCache.listingLookup(group, Some(ArtifactId("bar")))
+        // A listing a minute old that lacks `baz` isn't refreshed for it yet.
+        unlistedNew  <- MavenCache.listingLookup(group, Some(ArtifactId("baz")))
+        _            <- age(MavenCache.metadataMaxStale + 1.minute)
+        aged         <- MavenCache.versionsLookup(ga) <*> MavenCache.listingLookup(group, None) <*> MavenCache.listingLookup(group, Some(ArtifactId("baz")))
+        asked        <- fakes.asked("repo1") <*> fakes.asked("gcs")
+      yield assertTrue(
+        uncached == (Lookup.Upstream, Lookup.Upstream),
+        cached == (Lookup.Found, Lookup.NotFound, Lookup.Found),
+        listed == Lookup.Found,
+        unlistedNew == Lookup.Found,
+        // Versions this old are refreshed before answering; the listing is served, but not for `baz`.
+        aged == (Lookup.Upstream, Lookup.Found, Lookup.Upstream),
+        asked == (Chunk.empty, Chunk.empty),
+      )
+    },
     test("prune drops rows not read in 30 days and expired 'not found's") {
       for
         fakes  <- ZIO.service[Fakes]

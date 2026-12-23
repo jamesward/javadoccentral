@@ -192,6 +192,59 @@ object MavenCache:
         writeListing(groupId, listing.value, fromFallback).as(listing.value),
     )
 
+  // ---- Whether a lookup would wait on Maven Central (for the guard) ----
+
+  /** Where a versions or listing lookup would get its answer, without making it. */
+  enum Lookup derives CanEqual:
+    /** Postgres has versions (or a listing) it would serve. */
+    case Found
+    /** Postgres remembers repo1's "not found" (or an artifact with no versions). */
+    case NotFound
+    /** Nothing usable is cached: the lookup waits on Maven Central. */
+    case Upstream
+
+  /**
+   * What [[versions]] would do for `ga`: a row it refreshes before answering (older than
+   * [[metadataMaxStale]]) is `Upstream`, one it serves and refreshes in the background isn't.
+   * If Postgres can't be asked, the lookup would go to Maven Central, so that's `Upstream` too.
+   */
+  def versionsLookup(ga: GroupArtifact): ZIO[MavenCache, Nothing, Lookup] =
+    if !storable(ga.groupId, ga.artifactId) then ZIO.succeed(Lookup.Upstream)
+    else
+      val maxStale = metadataMaxStale.toSeconds
+      isNotFound("artifact", gaKey(ga)).flatMap: missing =>
+        if missing then ZIO.succeed(Lookup.NotFound)
+        else
+          withDb("read", Option.empty[Boolean]):
+            sql"""select cardinality(versions) > 0 from artifact_metadata
+                  where group_id = ${ga.groupId.toString} and artifact_id = ${ga.artifactId.toString}
+                    and fetched_at > now() - make_interval(secs => $maxStale)""".zQuery[Boolean].map(_.headOption)
+          .map:
+            case Some(true)  => Lookup.Found
+            case Some(false) => Lookup.NotFound
+            case None        => Lookup.Upstream
+
+  /**
+   * What [[artifacts]] (or, with `wanted`, [[artifactsIncluding]]) would do for `groupId`: a
+   * listing that doesn't name `wanted` and is older than [[unknownArtifactRefresh]] is refreshed
+   * before answering, so it's `Upstream`.
+   */
+  def listingLookup(groupId: GroupId, wanted: Option[ArtifactId]): ZIO[MavenCache, Nothing, Lookup] =
+    if !storable(groupId) then ZIO.succeed(Lookup.Upstream)
+    else
+      isNotFound("group", groupId.toString).flatMap: missing =>
+        if missing then ZIO.succeed(Lookup.NotFound)
+        else
+          withDb("read", false):
+            wanted match
+              case None =>
+                sql"""select 1 from group_listing where group_id = ${groupId.toString}""".zQuery[Int].map(_.nonEmpty)
+              case Some(artifactId) =>
+                val refresh = unknownArtifactRefresh.toSeconds
+                sql"""select 1 from group_listing where group_id = ${groupId.toString}
+                        and (${artifactId.toString} = any(artifact_ids) or fetched_at > now() - make_interval(secs => $refresh))""".zQuery[Int].map(_.nonEmpty)
+          .map(cached => if cached then Lookup.Found else Lookup.Upstream)
+
   // ---- Missing jars ----
 
   /** Whether repo1 recently said this version has no `classifier` jar. */

@@ -27,11 +27,14 @@ object JavadocsGuardSpec extends ZIOSpecDefault:
     ZLayer.scoped(cache("javadoc").map(Extractor.JavadocCache(_, _))) ++
       ZLayer.scoped(cache("sources").map(Extractor.SourcesCache(_, _)))
 
-  /** A guard allowing each client 2 uncached jars. */
-  private val guard: ZLayer[Any, Config.Error, Guard] =
-    caches >>> ZLayer.scopedEnvironment:
+  /** A guard allowing each client 2 uncached jars. Its `MavenCache` is empty, and never asked for more. */
+  private val guard: ZLayer[Any, Throwable, Guard] =
+    (caches ++ (PostgresContainer.freshDatabase >>> MavenCache.layer)) >>> ZLayer.scopedEnvironment:
       ZIO.withConfigProvider(ConfigProvider.fromMap(Map("GUARD_NEW_KEYS_PER_CLIENT" -> "2"))):
         JavadocsGuard.layer.build
+
+  private def metadata(path: String): Option[JavadocsGuard.Metadata] =
+    JavadocsGuard.metadata(Request.get(URL.decode(path).toOption.get))
 
   private def limited(request: Request, client: String): ZIO[Guard, Nothing, Boolean] =
     ZIO.serviceWithZIO[Guard](_.judge(request, ClientIp(client))).map(_.exists(_.reason == NewKeyPerClient.reason))
@@ -52,6 +55,8 @@ object JavadocsGuardSpec extends ZIOSpecDefault:
           gav("/com.example/foo/1.0") == Some("com.example/foo/1.0"),
           gav("/com.example/foo/1.0/index.html") == Some("com.example/foo/1.0"),
           gav("/llms/com.example/foo/1.0") == Some("com.example/foo/1.0"),
+          // `/llms` doesn't resolve `latest`: it looks for a jar of a version named "latest".
+          gav("/llms/com.example/foo/latest") == Some("com.example/foo/latest"),
         )
       },
       test("routes that fetch no jar name none") {
@@ -65,6 +70,51 @@ object JavadocsGuardSpec extends ZIOSpecDefault:
           gav("/com.example/foo/badge.svg").isEmpty,
           gav("/sitemap/com.example/foo/1.0").isEmpty,
         )
+      },
+    ),
+    suite("metadata")(
+      test("routes that read a listing or versions name it") {
+        import JavadocsGuard.Metadata.*
+        val ga = GroupArtifact(GroupId("com.example"), ArtifactId("foo"))
+        assertTrue(
+          metadata("/com.example") == Some(Listing(GroupId("com.example"))),
+          metadata("/api") == Some(Listing(GroupId("api"))),
+          metadata("/com.example/foo") == Some(ArtifactPage(ga)),
+          metadata("/api/foo") == Some(ArtifactPage(GroupArtifact(GroupId("api"), ArtifactId("foo")))),
+          metadata("/com.example/foo/latest") == Some(Versions(ga)),
+          metadata("/com.example/foo/latest/index.html") == Some(Versions(ga)),
+          metadata("/com.example/foo/badge.svg") == Some(Versions(ga)),
+          metadata("/llms/com.example/foo") == Some(Versions(ga)),
+          metadata("/api/latest-version?groupId=com.example&artifactId=foo") == Some(Versions(ga)),
+          metadata("/api/symbol-source?groupId=com.example&artifactId=foo&symbol=Foo") == Some(Versions(ga)),
+          metadata("/api/symbol-source?groupId=com.example&artifactId=foo&version=&symbol=Foo") == Some(Versions(ga)),
+        )
+      },
+      test("routes that read no metadata, or redirect first, name none") {
+        assertTrue(
+          metadata("/com.example/") == None,
+          metadata("/com.example?artifactId=foo") == None,
+          metadata("/com.example/foo/") == None,
+          metadata("/com.example/foo?version=1.0") == None,
+          metadata("/com.example/foo/1.0") == None,
+          metadata("/com.example/foo/1.0/index.html") == None,
+          metadata("/llms/com.example") == None,
+          metadata("/sitemap/com.example") == None,
+          metadata("/api/latest-version") == None,
+          metadata("/api/symbol-source?groupId=com.example&artifactId=foo&version=1.0&symbol=Foo") == None,
+          metadata("/api/search-artifacts?query=foo") == None,
+        )
+      },
+      test("of the app's routes, only the browse ones read metadata") {
+        // Each route's pattern with its parameters filled in, e.g. `/llms/x/x`.
+        val paths = Web.app.routes.map(_.routePattern.pathCodec.render).distinct.map: pattern =>
+          pattern -> "\\{[^}]*\\}|\\.\\.\\.".r.replaceAllIn(pattern, "x")
+        val browse = Set(
+          "/{groupId}", "/{groupId}/{artifactId}", "/{groupId}/{artifactId}/badge.svg",
+          "/llms/{groupId}/{artifactId}", "/api/latest-version", "/api/symbol-source",
+        )
+        val reading = paths.filter((_, path) => metadata(if path.startsWith("/api/") then path + "?groupId=g&artifactId=a" else path).isDefined).map(_._1).toSet
+        assertTrue(paths.nonEmpty, reading == browse)
       },
     ),
     suite("new-key budget")(
@@ -89,6 +139,23 @@ object JavadocsGuardSpec extends ZIOSpecDefault:
           second <- limited(toolCall("get_javadoc_symbol", "2.0"), "10.0.1.1")
           third  <- limited(toolCall("list_javadoc_symbols", "3.0"), "10.0.1.1")
         yield assertTrue(!free.exists(identity), !first, body.contains("get_source_file"), !second, third)
+      },
+      test("a version named latest spends it on /api: the API looks for that jar, it doesn't resolve latest") {
+        for
+          first  <- limited(api("javadoc-index", "latest"), "10.0.3.1")
+          _      <- limited(api("source-file", "1.0"), "10.0.3.1")
+          third  <- limited(api("list-source-files", "latest"), "10.0.3.1")
+        yield assertTrue(!first, third)
+      },
+      test("MCP tool calls with snake_case arguments spend it too") {
+        def snake(version: String) = Request.post(URL(Path.root / "mcp"), Body.fromString(
+          s"""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_source_files",""" +
+            s""""arguments":{"group_id":"com.example","artifact_id":"foo","version":"$version"}}}"""))
+        for
+          first  <- limited(snake("1.0"), "10.0.4.1")
+          second <- limited(snake("2.0"), "10.0.4.1")
+          third  <- limited(snake("3.0"), "10.0.4.1")
+        yield assertTrue(!first, !second, third)
       },
       test("a conditional request for a version page spends it: only jar entries get an early 304") {
         def page(version: String) = Request.get(URL(Path.root / "com.example" / "foo" / version)).addHeader(Header.IfNoneMatch.Any)

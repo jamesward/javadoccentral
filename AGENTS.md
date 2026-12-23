@@ -595,9 +595,10 @@ so keep it free of this app's types. In short:
   it logs every request at INFO with status, URL and the `server` / `cf-ray` /
   `cf-cache-status` / `age` headers. A failure is cached nowhere (`JarCache`,
   `LatestCache`), so a retry refetches. Every request for an uncached GAV costs
-  `new-key` budget (30 per IP per 10 minutes), so `AppSpec`'s shared guard
-  (`suiteGuard`) allows 10,000; otherwise retries during an outage would turn
-  into 429s. The crawler-budget test builds its own default guard per attempt.
+  `new-key` budget (30 per IP per 10 minutes), and every uncached group or
+  artifact name `metadata-miss` budget (300), so `AppSpec`'s shared guard
+  (`suiteGuard`, and the other specs' guards) allows 10,000 of each; otherwise
+  retries during an outage would turn into 429s. The crawler-budget test builds its own default guard per attempt.
 - `KotlinLibsSpec` covers Kotlin libraries on every surface (Extractor, REST, browse,
   `/llms`, MCP). Current Kotlin Multiplatform releases (kotlinx-coroutines, okio,
   splitties) publish no javadoc jar or an empty one (only a manifest), and neither
@@ -894,7 +895,7 @@ Balances latency, freshness, and load on repo1 (Nov 2026 design):
 
 All flood, crawler and probe handling goes through zio-http-guard's `Guard`,
 configured in `JavadocsGuard` (detectors: `probe-shape`, `new-key`,
-`client-hints`) and tuned with `GUARD_*` config vars. Don't add separate
+`metadata-miss`, `client-hints`) and tuned with `GUARD_*` config vars. Don't add separate
 limiter middleware (the old `BadActorMiddleware` and per-User-Agent
 `CrawlerLimiter` were removed: the latter 429'd Googlebot on cached pages).
 `/llms/{g}/{a}/{v}` (the markdown symbol listing) fetches a jar too, so
@@ -911,6 +912,43 @@ across all its IPs (`ClientKey.crawlerOrIp`); a per-IP budget let Meta's
 crawler, rotating through dozens of IPs, download a jar every ~10 seconds and
 push the dyno into swap. A rate-limit verdict doesn't flag the client, so a
 limited crawler still gets cached pages.
+`metadata-miss` (Dec 2026 adversarial review) is a second `NewKeyPerClient`, under
+its own name and log reason, for what requests read before any jar: a group
+listing or an artifact's versions (`JavadocsGuard.Metadata`). It covers `/{g}`,
+`/{g}/{a}` (which, for a name that isn't an artifact, also reads the listings of
+`g.a` and `g`), `/{g}/{a}/latest/...`, `/{g}/{a}/badge.svg`, `/llms/{g}/{a}`,
+`/api/latest-version`, `/api/symbol-source` without a version, and the MCP tools
+mirroring the last two (`get_latest_version`, `get_symbol_source`). It costs only
+when `MavenCache` would wait on Maven Central (`MavenCache.versionsLookup` /
+`listingLookup`: no row and no remembered "not found", a versions row past
+`metadataMaxStale`, a listing that lacks the wanted artifact and is past
+`unknownArtifactRefresh`), so cached names stay free; one indexed Postgres query or
+two per such request is the price. Before it, a client asking for random names
+spent repo1's one 20/s budget (each name 1–2 repo1 requests, "not found" cached
+for an hour), so everyone else's metadata came from GCS (up to a day stale),
+`dev.zio`'s listing failed on GCS's 10 s cap, and what only repo1 can confirm
+answered 503. `MetadataMissSpec` checks every route against fake mirrors.
+`mcpAsApi` maps snake_case tool arguments (`group_id`) to the `/api` names: before,
+they skipped both budgets. A version named `latest` on `/api` and `/llms` costs jar
+budget (only browse paths resolve `latest`; those fetched a jar of a version named
+"latest" with no budget).
+
+Budget config vars (defaults in `JavadocsGuard`; zio-http-guard's README has the rest):
+
+| Variable | Default | What |
+|---|---|---|
+| `GUARD_NEW_KEYS_PER_CLIENT` / `GUARD_NEW_KEYS_WINDOW` | 30 / 10m | uncached jars (GAVs) per client |
+| `GUARD_METADATA_NEW_KEYS_PER_CLIENT` / `GUARD_METADATA_NEW_KEYS_WINDOW` | 300 / 10m | uncached group listings and artifact versions per client |
+
+Both are per IP, or per declared crawler across its IPs. The jar budget is about a
+version page every 20 s for 10 minutes; a person reads far fewer. The metadata
+budget is ten times that, because a name costs a few small repo1 requests instead of
+a jar download: a person browsing, a build checking its dependencies'
+latest versions (most are cached) or an agent looking up dozens of artifacts stays
+well inside it, while one client at the limit gets at most ~2.5 repo1 requests a
+second (300 × up to 5 for a non-artifact `/{g}/{a}`, over 600 s), an eighth of
+repo1's budget. `GUARD_DISABLED_DETECTORS=metadata-miss` turns it off; `GUARD_MODE=observe`
+logs what it would refuse (`reason=metadata-miss`).
 The guard runs before browse routes can interpret arbitrary paths as Maven
 coordinates. Keep generic probe classification in `zio-http-guard`'s
 `Probe.suspectPath` (used by `probe-shape`), not as a growing list of
@@ -958,6 +996,9 @@ restart on demand and unbounded CPU an outage, so:
 - **Headers**: `Vary: Accept` on GAV paths (a page is HTML or markdown by `Accept`
   under year-long `immutable` headers) and `X-Content-Type-Options: nosniff` on
   everything (`Web.withResponseHeaders`, which also sees the early 304s).
+- **Maven Central metadata**: uncached group and artifact names cost `metadata-miss`
+  budget per client (see "Security probe filtering"), so one client can't spend
+  repo1's shared 20/s on random names.
 - Error bodies never carry a driver's or provider's message (`SearchError`,
   `artifactSearch`, `/llms`): log it, answer with what to do.
 - Still open: publisher HTML/JS is served on the app's own origin (a CSP `sandbox`
@@ -965,7 +1006,13 @@ restart on demand and unbounded CPU an outage, so:
   jar content); the name tier of `symbol_to_artifact` stops at any artifact whose
   name contains the query, so a published `…:objectmapper-…` hides jackson-databind;
   zio-mavencentral's own `readEntry` should cap reads too; the native
-  `html-to-markdown` converter gets publisher HTML of up to `maxRawDocChars`.
+  `html-to-markdown` converter gets publisher HTML of up to `maxRawDocChars`;
+  `/{g}/{a}/latest/{path}` fetches the latest version's javadoc jar (`LatestPage.find`)
+  without jar budget, since the guard can't know the version before resolving it (its
+  metadata read is budgeted); background revalidation of cached rows (older than
+  `metadataTtl` / `listingTtl`) reaches repo1 without budget, once per row per TTL;
+  AI search's `MavenCentral.isArtifact` and `Extractor.latest` skip `MavenCache`
+  (bounded by `AiBudget`).
 
 ### Caching disk-backed values
 
