@@ -49,9 +49,16 @@ object App extends ZIOAppDefault:
   private val jarSweepInterval: Duration = 30.seconds
 
   // Cache-miss jar fetches running at once, per cache, and how many more may
-  // wait; beyond that a miss gets a 503. See `Extractor.boundedGet`.
-  private val maxConcurrentJarFetches = 8
-  private val maxQueuedJarFetches     = 16
+  // wait; beyond that a miss gets a 503. See `Extractor.boundedGet`. Running
+  // fetches cost memory (open jars, buffers); a waiting one is only a fiber, and
+  // its request gives up after `Extractor.missWait`. The queue has to hold the
+  // burst after a deploy: the new dyno's cache is empty, so nearly every request
+  // is a miss (with 16 waiting, two deploys on Dec 23 2026 answered 29 and 165 503s).
+  val maxConcurrentJarFetches = 8
+  val maxQueuedJarFetches     = 200
+
+  val jarFetchBulkhead: ZIO[Scope, Nothing, Bulkhead] =
+    Bulkhead.make(maxInFlightCalls = maxConcurrentJarFetches, maxQueueing = maxQueuedJarFetches)
 
   // Cached jars live on the dyno's ephemeral disk. Each cache entry owns one
   // immutable `.jar` file plus an open `ZipFile` handle; reads are random-
@@ -72,7 +79,7 @@ object App extends ZIOAppDefault:
                         coldIdleTtl = Some(jarColdIdleTtl),
                         sweepInterval = jarSweepInterval,
                       )
-        misses     <- Bulkhead.make(maxInFlightCalls = maxConcurrentJarFetches, maxQueueing = maxQueuedJarFetches)
+        misses     <- jarFetchBulkhead
         mavenCache <- ZIO.service[MavenCache]
       yield new Extractor.JavadocCache(cache, misses, missing = Some(Extractor.MissingJars(mavenCache, "javadoc")))
 
@@ -88,7 +95,7 @@ object App extends ZIOAppDefault:
                         coldIdleTtl = Some(jarColdIdleTtl),
                         sweepInterval = jarSweepInterval,
                       )
-        misses     <- Bulkhead.make(maxInFlightCalls = maxConcurrentJarFetches, maxQueueing = maxQueuedJarFetches)
+        misses     <- jarFetchBulkhead
         mavenCache <- ZIO.service[MavenCache]
       yield new Extractor.SourcesCache(cache, misses, missing = Some(Extractor.MissingJars(mavenCache, "sources")))
 
