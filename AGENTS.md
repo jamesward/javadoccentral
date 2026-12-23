@@ -265,13 +265,18 @@ Evals of agents using this server (Spring AI agents on gpt-oss-120b, see the
   An MCP defect is logged once, by zio-http-mcp (`MCP.logMcp` only logs typed
   errors).
 - **Overload looked like a Maven Central outage** (#271): when the jar-fetch
-  bulkhead (8 in flight, 16 queued per cache) was full, a crawler burst got
+  bulkhead (8 in flight, at the time 16 queued per cache) was full, a crawler burst got
   "Maven Central could not be reached", with nothing in the app log. That is
   now `Extractor.JarBusy`: a 503 + `Retry-After` saying javadocs.dev is busy
   (`Web.busy`), a busy `ErrorMessages.jar` text, one INFO `Jar fetch busy`
   line per answer (with `gav`, `reason` and the guard's `client_ip`), and
   `javadocFetchBusy` / `sourcesFetchBusy` counts in `cache stats`
   (`JarBusySpec`). `UpstreamUnavailableError` means a real network/5xx failure.
+- **Deploys answered a burst of 503s** (Dec 23 2026: 29 and 165, each about
+  3 minutes after a release): jars are cached on the dyno's own disk, so a new dyno
+  starts empty and its first requests are nearly all misses, more than 16 waiting
+  fetches could hold. The queue is now 200 (`App.maxQueuedJarFetches`), still 8 at
+  once, which is what bounds memory (`JarBurstSpec`).
 
 ## MCP client IP logging
 
