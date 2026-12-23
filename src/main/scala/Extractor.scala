@@ -220,7 +220,7 @@ object Extractor:
     handle.entrySize(path).flatMap:
       case Some(size) if size > max => ZIO.fail(tooBig(handle, path, max))
       case _ =>
-        handle.streamEntry(path, streamChunk).take(max.toLong + 1).runCollect
+        handle.entryStream(path, streamChunk).take(max.toLong + 1).runCollect
           .filterOrFail(_.size <= max)(tooBig(handle, path, max))
 
   /** [[readEntryBytes]] as UTF-8 text. */
@@ -776,8 +776,15 @@ object Extractor:
   enum Entry:
     /** A small entry, read whole. */
     case InMemory(bytes: Chunk[Byte])
-    /** A big entry, read 64 KB at a time as netty sends it. */
-    case Streamed(size: Long, bytes: ZStream[Any, Nothing, Byte])
+    /** A big entry, read 64 KB at a time as netty sends it. Its bytes fail with
+     *  [[CorruptEntry]] when the entry's compressed data turns out bad after the response
+     *  has started, which ends the connection. */
+    case Streamed(size: Long, bytes: ZStream[Any, CorruptEntry, Byte])
+
+  /** An entry's compressed data didn't inflate partway through serving it (the publisher's
+   *  bytes): the response is cut off, which only ending the connection can say. */
+  final case class CorruptEntry(gav: GroupArtifactVersion, path: String, reason: String)
+      extends java.io.IOException(s"$gav $path: $reason")
 
   /** A single jar entry for the HTTP file-serving path in `Web.scala`. A
    *  missing entry fails here, before any response is sent.
@@ -796,9 +803,21 @@ object Extractor:
       size   <- handle.entrySize(entry).mapError(notFound)
       read   <- size match
                   case Some(size) if size > streamAbove =>
-                    // The entry exists, so a failure while streaming is a defect. At most `size`
-                    // bytes: the response's Content-Length, whatever the entry inflates to.
-                    ZIO.succeed(Entry.Streamed(size, handle.streamEntry(entry, streamChunk).take(size).orDieWith(e => IllegalStateException(s"$e after entrySize found it"))))
+                    // Compressed data that's bad from the start (a crafted jar) fails here, before
+                    // the response, like any corrupt jar. Bad data further in can only cut the
+                    // response off: logged at WARN (it's the publisher's), not a defect. At most
+                    // `size` bytes: the response's Content-Length, whatever the entry inflates to.
+                    val notFoundOrCorrupt: JarCache.JarEntryNotFound | JarCache.UpstreamCorruptError => JavadocFileNotFound | JarCache.UpstreamCorruptError =
+                      case e: JarCache.JarEntryNotFound     => notFound(e)
+                      case e: JarCache.UpstreamCorruptError => e
+                    val bytes = handle.entryStream(entry, streamChunk).take(size).catchAll:
+                      case e: JarCache.UpstreamCorruptError =>
+                        ZStream.fromZIO(ZIO.logWarning(s"Cut off a javadoc file whose data is corrupt: $groupArtifactVersion $entry: ${e.reason}"))
+                          *> ZStream.fail(CorruptEntry(groupArtifactVersion, entry, e.reason))
+                      case e: JarCache.JarEntryNotFound =>
+                        ZStream.die(IllegalStateException(s"$e after entrySize found it"))
+                    handle.entryStream(entry, streamChunk).take(1).runDrain.mapError(notFoundOrCorrupt)
+                      .as(Entry.Streamed(size, bytes))
                   case _ =>
                     readEntryBytes(handle, entry, streamAbove.toInt).mapError:
                       case e: JarCache.JarEntryNotFound      => notFound(e)

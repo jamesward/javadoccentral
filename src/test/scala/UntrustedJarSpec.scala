@@ -49,9 +49,41 @@ object UntrustedJarSpec extends ZIOSpecDefault:
         if String(jar, i + 46, nameLength) == "bomb.html" then buffer.putInt(i + 24, 10)
     jar
 
+  /** Over `Extractor.streamAbove`, so the file-serving path streams it; text, so it deflates to Huffman blocks. */
+  private val bigText: Array[Byte] = (1 to 200_000).map(i => s"line $i\n").mkString.getBytes
+
+  /**
+   * A jar whose big entry `bad-start.js` has compressed data that's invalid from its first byte
+   * (`0xff`: a final block of the reserved type), and whose `bad-middle.js` ends halfway (its
+   * central directory records half its compressed size), beside the bomb of [[bombJar]].
+   */
+  private def corruptJar: Array[Byte] =
+    val bytes = ByteArrayOutputStream()
+    val out   = ZipOutputStream(bytes)
+    Seq("bad-start.js", "bad-middle.js").foreach: name =>
+      out.putNextEntry(ZipEntry(name))
+      out.write(bigText)
+      out.closeEntry()
+    out.close()
+    val jar    = bytes.toByteArray
+    val buffer = ByteBuffer.wrap(jar).nn.order(ByteOrder.LITTLE_ENDIAN).nn
+    (0 until jar.length - 46).foreach: i =>
+      // Local header: signature PK\3\4, name length at 26, extra length at 28, name at 30, then the data.
+      if buffer.getInt(i) == 0x04034b50 && String(jar, i + 30, buffer.getShort(i + 26).toInt) == "bad-start.js" then
+        val data = i + 30 + buffer.getShort(i + 26) + buffer.getShort(i + 28)
+        (data until data + 8).foreach(j => jar(j) = 0xff.toByte)
+      // Central directory header: compressed size at 20.
+      if buffer.getInt(i) == 0x02014b50 && String(jar, i + 46, buffer.getShort(i + 28).toInt) == "bad-middle.js" then
+        buffer.putInt(i + 20, buffer.getInt(i + 20) / 2)
+    jar
+
+  private val corruptGav = GroupArtifactVersion(GroupId("com.example"), ArtifactId("corrupt"), Version("1.0.0"))
+
   private val javadocCache: ZIO[Scope, Nothing, Extractor.JavadocCache] =
     val download: (GroupArtifactVersion, File) => ZIO[Client & MavenCentralRepo, JarCache.DownloadError, JarMeta] =
-      (_, target) => ZIO.attemptBlockingIO(Files.write(target.toPath, bombJar)).orDie.as(JarMeta(None, None))
+      (g, target) =>
+        val jar = if g == corruptGav then corruptJar else bombJar
+        ZIO.attemptBlockingIO(Files.write(target.toPath, jar)).orDie.as(JarMeta(None, None))
     for
       dir    <- ZIO.attemptBlockingIO(Files.createTempDirectory("untrusted-jar-spec").nn.toFile).orDie
       cache  <- JarCache.make(dir, download, label = "javadoc")
@@ -83,6 +115,23 @@ object UntrustedJarSpec extends ZIOSpecDefault:
           okServed match
             case Extractor.Entry.InMemory(bytes) => bytes.size == 15
             case _                               => false
+        )
+      .provide(Client.default, MavenCentralRepo.live)
+    },
+    test("a big entry whose compressed data is bad is a corrupt jar before the response, and cuts the response off after it, never a defect") {
+      ZIO.scoped:
+        for
+          cache  <- javadocCache
+          start  <- Extractor.javadocEntry(corruptGav, "bad-start.js").provideSome[Client & MavenCentralRepo](ZLayer.succeed(cache)).either
+          middle <- Extractor.javadocEntry(corruptGav, "bad-middle.js").provideSome[Client & MavenCentralRepo](ZLayer.succeed(cache))
+          served <- middle match
+                      case Extractor.Entry.Streamed(_, bytes) => bytes.runFold(0L)((n, _) => n + 1).exit
+                      case other                               => ZIO.dieMessage(s"expected a streamed entry, got $other")
+        yield assertTrue(
+          tooBig(start),
+          served match
+            case Exit.Failure(cause) => cause.failureOption.exists(_.isInstanceOf[Extractor.CorruptEntry]) && cause.defects.isEmpty
+            case _                   => false
         )
       .provide(Client.default, MavenCentralRepo.live)
     },

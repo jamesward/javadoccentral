@@ -982,6 +982,14 @@ restart on demand and unbounded CPU an outage, so:
   limit (`maxEntryBytes` 16 MB, `maxIndexBytes` 32 MB, `SourceDocs.maxFileBytes`);
   too big is `JarCache.UpstreamCorruptError`. Streamed entries are cut at their
   `Content-Length`. `UntrustedJarSpec` builds such a jar.
+- **Corrupt compressed data**: read entries with `JarHandle.entryStream` (or the
+  `Extractor` readers), never the deprecated `streamEntry`, which dies on it. Bad
+  data is `JarCache.UpstreamCorruptError`, served like any corrupt jar. A streamed
+  entry reads its first chunk before the response, so data that's bad from the
+  start is caught there; bad data further in fails the body with
+  `Extractor.CorruptEntry`, logged at WARN, and zio-http closes the connection
+  (its `Content-Length` can't be met). Before, each request for such a page was a
+  defect logged at ERROR, which heroku-ops reports as an incident.
 - **Regexes on caller input**: `get_source_file`'s `grep` matches through
   `Extractor.Deadline` (`grepBudget` 2 s, `maxGrepChars` 500, on a blocking
   thread): `(.*.){10}#` ran 40 s+ per line before. Regexes over publisher text

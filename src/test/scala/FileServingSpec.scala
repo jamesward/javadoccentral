@@ -400,7 +400,7 @@ object FileServingSpec extends ZIOSpecDefault:
         cache <- ZIO.service[Extractor.JavadocCache]
         handle <- cache.get(gav)
         held <- Promise.make[Nothing, Unit]
-        reader <- handle.streamEntry("big.js").take(1).tap(_ => held.await).runDrain.fork
+        reader <- handle.entryStream("big.js").take(1).tap(_ => held.await).runDrain.fork
         _ <- ZIO.sleep(warmTtl * 3)
         warm <- cache.cache.warmCount
         _ <- held.succeed(())
