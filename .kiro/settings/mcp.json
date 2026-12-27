@@ -18,7 +18,7 @@
     },
     "skills": {
       "type": "http",
-      "url": "https://www.skillsjars.com/mcp?skill=com.jamesward:skills"
+      "url": "https://mcp.jamesward.com/"
     }
   }
 }
