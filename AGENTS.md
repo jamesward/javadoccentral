@@ -8,7 +8,7 @@ JavaDoc Central — a Scala web app that serves javadocs from Maven Central arti
 
 ## Build Instructions
 
-Follow the `zen-of-projects` Skill (extract with `./sbta extractSkillsJars`);
+Follow the `zen-of-projects` Skill (from the `skills` MCP server, see "Skills");
 this file records only project-specific facts and exceptions.
 
 Run sbt with the project launcher `./sbta` (`sbta.bat` on Windows).
@@ -50,7 +50,6 @@ This is a **server** project (Heroku). Build plugins: sbt-native-packager
 
   ```bash
   ./sbta shutdown
-  ./sbta extractSkillsJars
   ./sbta "Test / compile; testFull; stage"
   ./sbta shutdown
   ```
@@ -82,8 +81,11 @@ This is a **server** project (Heroku). Build plugins: sbt-native-packager
 
 ### Skills
 
-Skills are extracted (git-ignored) into `.kiro/skills/` with
-`./sbta extractSkillsJars`. Read the relevant `SKILL.md` files before working:
+Skills come from the `skills` MCP server (`https://mcp.jamesward.com/`, configured in
+`.mcp.json` and `.kiro/settings/mcp.json`). Read the relevant ones before working. Where
+the agent doesn't list them as Skills, read them as resources, for example
+`skill://jamesward/skills/zen-of-projects/SKILL.md` (in Claude Code, `ReadMcpResourceTool`,
+loaded with ToolSearch):
 
 - `zen-of-projects` — project conventions.
 - `zen-of-maintenance` — the maintenance and incident routines and the

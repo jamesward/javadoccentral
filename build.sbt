@@ -58,7 +58,7 @@ scalaVersion := "3.10.1"
 
 // SkillsJars
 skillsJarsOutputDir := Some(file(".kiro/skills"))
-libraryDependencies += "com.jamesward" % "skills" % "0.0.33" % Skills
+libraryDependencies += "com.jamesward" % "skills" % "0.0.35" % Skills
 
 libraryDependencies ++= Seq(
   "dev.zio" %% "zio"                   % zioVersion,
@@ -105,15 +105,15 @@ libraryDependencies ++= Seq(
 )
 
 libraryDependencies ++= Seq(
-  "com.jamesward" %% "zio-http-mcp"     % "0.16.2",
-  "com.jamesward" %% "zio-mavencentral" % "0.22.0",
+  "com.jamesward" %% "zio-http-mcp"     % "0.16.4",
+  "com.jamesward" %% "zio-mavencentral" % "0.22.1",
 )
 
 // Used directly for bulkheads. Keep on the version zio-mavencentral is built
 // against (0.10.6): rezilience minor releases aren't binary compatible.
 libraryDependencies += "nl.vroste" %% "rezilience" % "0.10.6"
 
-libraryDependencies += "com.jamesward" %% "zio-http-guard" % "0.4.1"
+libraryDependencies += "com.jamesward" %% "zio-http-guard" % "0.4.2"
 
 Compile / packageDoc / publishArtifact := false
 
