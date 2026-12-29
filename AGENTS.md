@@ -105,8 +105,11 @@ heroku-ops also fires it for production incidents.
 
 `AppLogging.json` (zio-logging `consoleJsonLogger` + the slf4j2 bridge) logs
 one JSON object per line. Heroku `log-runtime-metrics` is on for `javadocs`
-(heroku-ops reads its memory samples). Not yet aligned: entries don't carry
-`request_id` from `X-Request-ID` (see the Skill's "Production Servers").
+(heroku-ops reads its memory samples). Every entry made during
+a request, the guard's and the request-served line included, carries Heroku's
+`X-Request-ID` as `request_id` (`Web.requestId`, applied outside the guard;
+`RequestIdSpec`). Requests without the header get none.
+Work a request forks (`forkDaemon`, such as indexing) inherits the id.
 
 `cache stats` carries `upstream`: outgoing requests per host and outcome
 (`2xx`, `304`, `404`, `4xx`, `5xx`, `err`) and `kb` of successful bodies since
@@ -139,7 +142,7 @@ cache." When editing them, keep the agent-steering posture:
 ## Privacy policy
 
 `/privacy` (`UI.privacyPolicy`) states what the service logs and where data
-goes: request log fields, Heroku Logplex (1,500 lines), the heroku-ops drain
+goes: request log fields (the request ID too), Heroku Logplex (1,500 lines), the heroku-ops drain
 (no store), Heroku Managed Inference for AI search, no cookies or analytics, a
 database of Maven data only. When a change alters any of that (a new log field,
 a cookie, a new third party, storing something about visitors), update the page

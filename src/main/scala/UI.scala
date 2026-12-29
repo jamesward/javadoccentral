@@ -378,7 +378,7 @@ object UI:
   // keep it in step with them (AGENTS.md, "Privacy policy").
   val privacyPolicy: Html =
     div(
-      p(em("Last updated: December 11, 2026")),
+      p(em("Last updated: December 29, 2026")),
       p(
         "javadocs.dev shows the documentation and source code of libraries published to Maven Central, ",
         "on web pages, a REST API and an MCP server. It is run by James Ward. It has no accounts, sets no ",
@@ -391,6 +391,7 @@ object UI:
         li("the method and URL, including search terms and any API parameters in it"),
         li("the ", code("User-Agent"), " and ", code("Accept"), " headers"),
         li("the response status, size and duration"),
+        li("a request ID (the ", code("X-Request-ID"), " header, which Heroku generates unless your client sends one)"),
         li("for MCP requests, the tool called with its arguments, and the client name and version your MCP client sends"),
       ),
       p(
