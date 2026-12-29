@@ -56,10 +56,6 @@ Test / scalacOptions ~= (_.filterNot(_.startsWith("-opt")))
 
 scalaVersion := "3.10.1"
 
-// SkillsJars
-skillsJarsOutputDir := Some(file(".kiro/skills"))
-libraryDependencies += "com.jamesward" % "skills" % "0.0.35" % Skills
-
 libraryDependencies ++= Seq(
   "dev.zio" %% "zio"                   % zioVersion,
   "dev.zio" %% "zio-concurrent"        % zioVersion,

@@ -14,7 +14,7 @@ this file records only project-specific facts and exceptions.
 Run sbt with the project launcher `./sbta` (`sbta.bat` on Windows).
 
 This is a **server** project (Heroku). Build plugins: sbt-native-packager
-(`JavaAppPackaging`, `stage`), sbt-reload (`runReload`), SkillsJars.
+(`JavaAppPackaging`, `stage`), sbt-reload (`runReload`).
 
 ### Exceptions to zen-of-projects
 
