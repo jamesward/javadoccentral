@@ -21,6 +21,8 @@ object JarBusySpec extends ZIOSpecDefault:
 
   private val ip = Header.Custom("X-Forwarded-For", "192.168.7.72")
 
+  private val requestId = Header.Custom("X-Request-ID", "0f1c5e0a-8f6b-4a53-9a55-3c1d2b7e9f10")
+
   private def writeJar(target: File): Unit =
     val out = ZipOutputStream(FileOutputStream(target))
     try
@@ -43,7 +45,7 @@ object JarBusySpec extends ZIOSpecDefault:
       yield Extractor.JavadocCache(cache, misses)
 
   private def get(path: Path): ZIO[Scope & Guard & MavenCache & SourceDocsStore & Extractor.JavadocCache & Extractor.SourcesCache & Extractor.LatestCache & Client & MavenCentralRepo & SymbolIndex & SymbolSearch.HerokuInference & SymbolSearch.SymbolSearchGuard, Nothing, (Response, String)] =
-    Web.appWithMiddleware.runZIO(Request.get(URL(path)).addHeader(ip)).flatMap(r => r.body.asString.orDie.map(r -> _))
+    Web.appWithMiddleware.runZIO(Request.get(URL(path)).addHeader(ip).addHeader(requestId)).flatMap(r => r.body.asString.orDie.map(r -> _))
 
 
   def spec = suite("JarBusy")(
@@ -56,7 +58,7 @@ object JarBusySpec extends ZIOSpecDefault:
         (took, (versionPage, versionBody))   <- get(Path.root / "com.example" / "other" / "1.0").timed
         (file, fileBody)                     <- get(Path.root / "com.example" / "other" / "1.0" / "index.html")
         (apiResp, apiBody)                   <- Web.appWithMiddleware.runZIO(
-                                                  Request.get(URL(Path.root / "api" / "javadoc-index", queryParams = QueryParams("groupId" -> "com.example", "artifactId" -> "other", "version" -> "1.0"))).addHeader(ip)
+                                                  Request.get(URL(Path.root / "api" / "javadoc-index", queryParams = QueryParams("groupId" -> "com.example", "artifactId" -> "other", "version" -> "1.0"))).addHeader(ip).addHeader(requestId)
                                                 ).flatMap(r => r.body.asString.orDie.map(r -> _))
         counted                               = cache.busy.sum()
         logs                                 <- ZTestLogger.logOutput
@@ -77,6 +79,7 @@ object JarBusySpec extends ZIOSpecDefault:
           busyLogs.size.toLong == counted,
           busyLogs.forall(_.annotations.get("gav").contains("com.example/other/1.0")),
           busyLogs.forall(_.annotations.get("client_ip").contains("192.168.7.72")),
+          busyLogs.forall(_.annotations.get("request_id").contains(requestId.value.toString)),
           errors.isEmpty,
         )
     },

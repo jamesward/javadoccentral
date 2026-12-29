@@ -1186,9 +1186,18 @@ object Web:
       Handler.scoped[R]:
         Handler.fromFunctionZIO[Request](request => handler(request).mapBoth(add(request), add(request)))
 
+  /**
+   * Logs Heroku's `X-Request-ID` as `request_id` on every entry made during a
+   * request, so the app's lines join with the router's. Heroku passes on a
+   * client-supplied id only in this form; anything else isn't logged.
+   */
+  val requestId: Middleware[Any] =
+    Middleware.logAnnotate: request =>
+      request.headers.get("X-Request-ID").filter(_.matches("[A-Za-z0-9+/=-]{20,200}")).map(LogAnnotation("request_id", _)).toSet
+
   // Request lines are logged at INFO with the headers that identify a client
   // or tell a script from a browser. The guard (see `JavadocsGuard`) sits
-  // outermost, so every log line of a request, including "Downloading jar",
+  // outside everything but `requestId` (so its lines carry the id too), and every log line of a request, including "Downloading jar",
   // carries client_ip / guard_tier; it also logs a per-minute guard_stats.
   val appWithMiddleware: Routes[Guard & MavenCache & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & Extractor.LatestCache & Client & MavenCentralRepo & SymbolIndex & HerokuInference & SymbolSearch.SymbolSearchGuard, Response] =
-    withResponseHeaders(app @@ immutableAssetNotModified @@ immutableAssetCacheHeaders) @@ Middleware.requestLogging(loggedRequestHeaders = ClientId.identifyingHeaders) @@ headStripBody @@ Guard.fromEnvironment
+    withResponseHeaders(app @@ immutableAssetNotModified @@ immutableAssetCacheHeaders) @@ Middleware.requestLogging(loggedRequestHeaders = ClientId.identifyingHeaders) @@ headStripBody @@ Guard.fromEnvironment @@ requestId
