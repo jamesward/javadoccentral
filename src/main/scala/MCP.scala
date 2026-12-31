@@ -23,6 +23,10 @@ object MCP:
   private final val artifactIdDoc =
     "The Maven artifactId, e.g. \"zio_3\". Scala artifactIds usually carry a Scala-version suffix such as _3 or " +
       "_2.13. If you don't know it, find it with search_artifacts or symbol_to_artifact."
+  private final val versionPrefixDoc =
+    "Optional. Only consider versions in this line: the newest version starting with it, e.g. \"3.9.\" or " +
+    "\"3.9\" for the newest Scala 3.9 patch (\"3.9\" doesn't match 3.90), or \"2.\" for the newest 2.x " +
+    "when you can't move to a new major. Omit it for the latest version overall."
   private final val versionDoc =
     "The artifact version, e.g. \"2.1.9\". Use get_latest_version to get the latest release."
 
@@ -43,6 +47,9 @@ object MCP:
       "latest release (or the newest pre-release if the artifact has no release at all).")
     @fieldNameAliases("include_pre_releases")
     includePreReleases: Option[Boolean] = None,
+    @description(versionPrefixDoc)
+    @fieldNameAliases("version_prefix")
+    versionPrefix: Option[String] = None,
   ) derives Schema:
     def groupArtifact: GroupArtifact = GroupArtifact(groupId, artifactId)
 
@@ -164,6 +171,13 @@ object MCP:
           s"${e.groupArtifact.groupId}:${e.groupArtifact.artifactId} (${e.reason}). This is a temporary " +
           "upstream problem, not a problem with the request: retry the same call shortly."
 
+    def latestInLine(e: Extractor.LatestError | MavenCache.NoVersionWithPrefix): String = e match
+      case e: MavenCache.NoVersionWithPrefix =>
+        s"${e.ga.groupId}:${e.ga.artifactId} has no version starting with \"${e.prefix}\"" +
+          e.newest.fold(".")(v => s" (its latest is $v).") +
+          " Check the prefix, or omit versionPrefix for the latest version overall."
+      case e: Extractor.LatestError => latest(e)
+
     def jar(kind: Jar)(e: Extractor.JarError): String = e match
       case e: NotFoundError =>
         s"No ${kind.name} jar on Maven Central for ${e.groupId}:${e.artifactId}:${e.version}. Either " +
@@ -271,7 +285,9 @@ object MCP:
       "Maven version order and skipping pre-releases; set " +
       "`includePreReleases` to true to get the newest version of any kind " +
       "(milestone, RC, beta...), e.g. when a class or method you are looking " +
-      "for is missing from the latest release. Works against the live Maven Central catalog — no " +
+      "for is missing from the latest release. Set `versionPrefix` (e.g. \"3.9.\") " +
+      "for the newest version within a line, such as a patch release of an " +
+      "older minor or the newest version of the current major. Works against the live Maven Central catalog — no " +
       "local install, build tool, or repository checkout required."
 
     val getIndex: String =
@@ -413,8 +429,8 @@ object MCP:
     .annotations(title = Some("Get latest version"), readOnly = True, destructive = False, idempotent = True, openWorld = True)
     .handle: (input: LatestVersionQuery) =>
       logMcp("get_latest_version", input.toString):
-        MavenCache.latest(input.groupArtifact, input.includePreReleases.getOrElse(false))
-      .mapError(ErrorMessages.latest)
+        MavenCache.latestInLine(input.groupArtifact, input.includePreReleases.getOrElse(false), input.versionPrefix.getOrElse(""))
+      .mapError(ErrorMessages.latestInLine)
 
   val getIndexTool = McpTool("get_javadoc_index")
     .description(Descriptions.getIndex)

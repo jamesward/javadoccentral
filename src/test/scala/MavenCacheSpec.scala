@@ -133,6 +133,40 @@ object MavenCacheSpec extends ZIOSpecDefault:
       yield
         assertTrue(latest == MavenCentral.Version("2.0"), stable == MavenCentral.Version("2.0"))
     },
+    test("versionPrefix picks the newest version in a line (#287)") {
+      def latestIn(prefix: String, includePreReleases: Boolean = false) =
+        MavenCache.latestInLine(ga, includePreReleases, prefix).mapBoth(_.toString, _.toString).either
+      for
+        fakes   <- ZIO.service[Fakes]
+        _       <- clearDb
+        _       <- fakes.set("repo1")(((_, _) => Response.text(metadata("3.8.0", "3.9.0", "3.9.1", "3.9.2-RC1", "3.10.0", "3.90.0", "4.0.0-RC1"))))
+        dotted  <- latestIn("3.9.")
+        number  <- latestIn("3.9")
+        blank   <- latestIn(" ")
+        onlyPre <- latestIn("4.")
+        none    <- latestIn("5.")
+        withPre <- latestIn("3.9", includePreReleases = true)
+      yield assertTrue(
+        dotted == Right("3.9.1"),
+        number == Right("3.9.1"),
+        blank == Right("3.90.0"),
+        onlyPre == Right("4.0.0-RC1"),
+        none == Left(MavenCache.NoVersionWithPrefix(ga, "5.", Some(MavenCentral.Version("3.90.0"))).toString),
+        withPre == Right("3.9.2-RC1"),
+      )
+    },
+    test("inLine: a prefix ending in a digit ends a number") {
+      val v = MavenCentral.Version.apply
+      assertTrue(
+        MavenCache.inLine("3.9")(v("3.9")),
+        MavenCache.inLine("3.9")(v("3.9.0")),
+        MavenCache.inLine("3.9")(v("3.9-RC1")),
+        !MavenCache.inLine("3.9")(v("3.90.0")),
+        MavenCache.inLine("3.9.")(v("3.9.0")),
+        !MavenCache.inLine("3.9.")(v("3.9")),
+        MavenCache.inLine("2.")(v("2.13.0")),
+      )
+    },
     test("a version the cached row doesn't list refreshes it at once, but not more than every 5 minutes") {
       for
         fakes     <- ZIO.service[Fakes]

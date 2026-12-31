@@ -355,6 +355,24 @@ object McpSpec extends ZIOSpecDefault:
       @@ MavenCentralRetry.aspect
       ,
 
+      test("get_latest_version takes a versionPrefix (or version_prefix) for the newest version in a line (#287)"):
+        for
+          port <- Server.install(Web.appWithMiddleware)
+          (camel, snake, none) <- withClient(port): client =>
+            def args(key: String, prefix: String) =
+              java.util.Map.of[String, Object]("groupId", "org.scala-lang", "artifactId", "scala3-library_3", key, prefix)
+            (callTool(client, "get_latest_version", args("versionPrefix", "3.3.")),
+              callTool(client, "get_latest_version", args("version_prefix", "3.3")),
+              callTool(client, "get_latest_version", args("versionPrefix", "0.0.")))
+        yield
+          assertNotError(camel) && assertNotError(snake) && assertIsError(none) && assertTrue(
+            resultText(camel).contains("\"3.3."), !resultText(camel).contains("RC"),
+            resultText(snake) == resultText(camel),
+            resultText(none).contains("no version starting with \"0.0.\""),
+          )
+      @@ MavenCentralRetry.aspect
+      ,
+
       // --- list_javadoc_symbols filter ---
       test("list_javadoc_symbols filter narrows the listing and is an optional input"):
         for

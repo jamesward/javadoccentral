@@ -98,11 +98,36 @@ object MavenCache:
 
   /** The latest release (or version of any kind, with `includePreReleases`). */
   def latest(ga: GroupArtifact, includePreReleases: Boolean = false): ZIO[MavenCache & MavenCentralRepo, Extractor.LatestError, Version] =
-    versions(ga)
-      .mapError:
-        case e: GroupIdOrArtifactIdNotFoundError => e
-        case Unavailable(reason)                 => Extractor.LatestUnavailable(ga, reason)
+    versionsForLatest(ga)
       .flatMap(vs => ZIO.fromOption(MavenCentral.latestOf(vs, includePreReleases)).orElseFail(Extractor.LatestNotFound(ga)))
+
+  private def versionsForLatest(ga: GroupArtifact): ZIO[MavenCache & MavenCentralRepo, GroupIdOrArtifactIdNotFoundError | Extractor.LatestUnavailable, Seq[Version]] =
+    versions(ga).mapError:
+      case e: GroupIdOrArtifactIdNotFoundError => e
+      case Unavailable(reason)                 => Extractor.LatestUnavailable(ga, reason)
+
+  /** A version prefix matched nothing: `ga` has versions, none of them in that line. */
+  case class NoVersionWithPrefix(ga: GroupArtifact, prefix: String, newest: Option[Version])
+
+  /**
+   * Whether `version` is in the line `prefix` names (#287): it starts with the prefix, and a prefix
+   * ending in a digit ends a number, so `3.9` matches `3.9.0` and `3.9-RC1` but not `3.90.0`.
+   */
+  def inLine(prefix: String)(version: Version): Boolean =
+    val v = version.toString
+    v.startsWith(prefix) && (prefix.isEmpty || !prefix.last.isDigit || v.length == prefix.length || !v.charAt(prefix.length).isDigit)
+
+  /**
+   * The latest release (or version of any kind, with `includePreReleases`) in the line `prefix`
+   * names, e.g. `3.9.` for the newest Scala 3.9 patch. A blank prefix means every version.
+   */
+  def latestInLine(ga: GroupArtifact, includePreReleases: Boolean, prefix: String): ZIO[MavenCache & MavenCentralRepo, Extractor.LatestError | NoVersionWithPrefix, Version] =
+    val trimmed = prefix.trim
+    if trimmed.isEmpty then latest(ga, includePreReleases)
+    else
+      versionsForLatest(ga).flatMap: vs =>
+        ZIO.fromOption(MavenCentral.latestOf(vs.filter(inLine(trimmed)), includePreReleases))
+          .orElseFail(NoVersionWithPrefix(ga, trimmed, MavenCentral.latestOf(vs, includePreReleases)))
 
   private def gaKey(ga: GroupArtifact): String = s"${ga.groupId}:${ga.artifactId}"
 
