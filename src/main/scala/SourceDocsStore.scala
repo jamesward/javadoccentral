@@ -84,7 +84,7 @@ object SourceDocsStore:
       store   <- ZIO.service[SourceDocsStore]
       promise <- Promise.make[Extractor.JarError, Option[List[Summary]]]
       running <- store.inFlight.putIfAbsent(gav, promise)
-      _       <- whenSources(gav)(parseAndSave(gav))
+      _       <- AppLogging.logDefect("Sources parse failed", LogAnnotation("gav", gav.toString))(whenSources(gav)(parseAndSave(gav)))
                    .intoPromise(promise)
                    .ensuring(store.inFlight.remove(gav))
                    .forkDaemon
@@ -255,7 +255,7 @@ object SourceDocsStore:
   private def members(gav: GroupArtifactVersion, id: String, row: DeclarationRow): UIO[List[Member]] =
     ZIO.fromEither(row.members.fromJson[List[Member]]).catchAll: error =>
       ZIO.logAnnotate(LogAnnotation("gav", gav.toString), LogAnnotation("id", id), LogAnnotation("error", error)):
-        ZIO.logWarning("Source docs members unreadable")
+        ZIO.logError("Source docs members unreadable")
       .as(Nil)
 
   /** Replaces the version's declarations, in one transaction. */

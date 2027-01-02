@@ -127,6 +127,14 @@ object Db:
   def isQueryBug(cause: Cause[Any]): Boolean =
     throwables(cause).exists(t => isSql(t) && problem(t).isEmpty && !timedOut(t))
 
+  /** Whether `cause` is code to fix: a query bug, or a defect that isn't the database being unavailable. */
+  def isBug(cause: Cause[Any]): Boolean =
+    isQueryBug(cause) || (cause.isDie && !unavailable(cause))
+
+  /** Whether `cause` is the database being unreachable, read-only or too slow, which passes. */
+  private def unavailable(cause: Cause[Any]): Boolean =
+    throwables(cause).exists(t => problem(t).isDefined || timedOut(t))
+
   /** Whether `t` is a statement cancelled by [[statementTimeout]] (SQLSTATE 57014): a slow
    *  query or a busy database, which passes, not a bug. */
   def timedOut(t: Throwable): Boolean =
@@ -144,7 +152,7 @@ object Db:
    */
   def logQueryFailure(message: => String, cause: Cause[Throwable]): UIO[Unit] =
     if skipped(cause) then ZIO.unit
-    else if throwables(cause).exists(t => problem(t).isDefined || timedOut(t)) then ZIO.logWarningCause(message, cause)
+    else if unavailable(cause) then ZIO.logWarningCause(message, cause)
     else ZIO.logErrorCause(message, cause)
 
   /** What a failure says about the database. */

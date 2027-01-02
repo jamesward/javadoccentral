@@ -183,7 +183,7 @@ object App extends ZIOAppDefault:
     // `JarCache` is append-only for the dyno's lifetime; ZipFile handles
     // are released when the cache layer's scope closes at app shutdown.
     val background =
-      logCacheStats.repeat(Schedule.spaced(statsInterval)).forkDaemon *>
+      logCacheStats.catchAllCause(ZIO.logErrorCause("cache stats failed", _)).repeat(Schedule.spaced(statsInterval)).forkDaemon *>
         MavenCache.prune.repeat(Schedule.spaced(1.day)).forkDaemon *>
         SourceDocsStore.prune.repeat(Schedule.spaced(1.day)).forkDaemon *>
         SymbolSource.prune.repeat(Schedule.spaced(1.day)).forkDaemon

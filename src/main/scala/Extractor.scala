@@ -152,7 +152,7 @@ object Extractor:
     ZIO.foreachDiscard(missing)(m => MavenCache.recordMissingJar(m.classifier, gav).provideEnvironment(ZEnvironment(m.cache)))
 
   private def awaitMiss(cache: JarCache, misses: Bulkhead, missWait: Duration, gav: GroupArtifactVersion): ZIO[Client & MavenCentralRepo, JarError, JarCache.JarHandle] =
-    misses(cache.get(gav))
+    AppLogging.logDefect("Jar fetch failed", LogAnnotation("gav", gav.toString))(misses(cache.get(gav)))
       .mapError(_.fold(JarBusy(gav, "too many jar fetches in progress"), identity))
       .forkDaemon
       .flatMap: fetch =>

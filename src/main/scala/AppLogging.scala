@@ -1,4 +1,5 @@
 import zio.*
+import zio.http.{Middleware, Routes}
 import zio.logging.{ConsoleLoggerConfig, LogFilter, LogFormat, consoleJsonLogger, consoleLogger}
 import zio.logging.slf4j.bridge.Slf4jBridge
 
@@ -34,6 +35,20 @@ object AppLogging:
   // Dev variant that also raises specific Java (slf4j) loggers to DEBUG.
   def debugWith(debugLoggers: Map[String, LogLevel]): ZLayer[Any, Nothing, Unit] =
     build(jsonConsole = false, LogLevel.Debug, LogLevel.Info, debugLoggers)
+
+  /**
+   * Logs a defect of `effect` at ERROR with its cause, and lets it go on. For work on a daemon fiber: ZIO logs a fiber's
+   * defect at DEBUG, and a request that waited for the result may have given up. Typed failures and interruption aren't logged.
+   */
+  def logDefect[R, E, A](message: => String, annotations: LogAnnotation*)(effect: ZIO[R, E, A]): ZIO[R, E, A] =
+    effect.tapDefect(cause => ZIO.logAnnotate(annotations.toSet)(ZIO.logErrorCause(message, cause)))
+
+  /**
+   * Logs a handler's defect (ERROR, with its cause) and answers 500, as zio-http does, but inside the middleware applied
+   * after it: zio-http logs it outside all of them, without their annotations (`request_id`, the guard's `client_ip`).
+   */
+  val logDefects: Middleware[Any] = new Middleware[Any]:
+    def apply[Env, Err](routes: Routes[Env, Err]): Routes[Env, Err] = routes.transform(_.sandbox)
 
   private def build(
     jsonConsole: Boolean,

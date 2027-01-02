@@ -60,7 +60,25 @@ object SymbolSearch:
     def make(settings: Settings): UIO[AiBudget] =
       Ref.make(Calls(Chunk.empty, Map.empty)).map(AiBudget(settings, _))
 
-  case class InferenceError(message: String)
+  /**
+   * @param cause    what failed, for the log
+   * @param logLevel WARN for trouble that passes by itself, FATAL for a refused key, ERROR for the rest
+   */
+  case class InferenceError(message: String, cause: Cause[Throwable] = Cause.empty, logLevel: LogLevel = LogLevel.Error)
+
+  object InferenceError:
+    /** The request or its answer didn't get through (the network, a timeout). */
+    def unreachable(e: Throwable): InferenceError =
+      InferenceError(s"Inference request failed: ${e.getMessage}", Cause.fail(e), LogLevel.Warning)
+
+    def refused(status: Status, body: String): InferenceError =
+      val logLevel = status.code match
+        case 401 | 403                                         => LogLevel.Fatal
+        case code if code == 408 || code == 429 || code >= 500 => LogLevel.Warning
+        case _                                                 => LogLevel.Error
+      InferenceError(s"Inference request failed with status ${status.code}: ${body.take(maxLoggedBody)}", logLevel = logLevel)
+
+    private val maxLoggedBody = 500
 
   /** @param expected a refusal by design (AI search over budget, a query too long), not a fault: not logged as an error. */
   case class SearchError(message: String, expected: Boolean = false)
@@ -138,21 +156,22 @@ object SymbolSearch:
         |]
         |""".stripMargin
     for
-      resp   <- ZIO.serviceWithZIO[HerokuInference](_.req(prompt)).mapError(e => InferenceError(e.getMessage))
+      resp   <- ZIO.serviceWithZIO[HerokuInference](_.req(prompt)).flatMap(_.collect).mapError(InferenceError.unreachable)
       _      <- failUnlessSuccess(resp)
-      body   <- resp.body.asJson[MessageResponse].tapError: e =>
-                  ZIO.logAnnotate(LogAnnotation("error", e.getMessage))(ZIO.logError("Failed to parse inference response"))
-                .mapError(e => InferenceError(s"Failed to parse inference response: ${e.getMessage}"))
+      body   <- resp.body.asJson[MessageResponse]
+                  .mapError(e => InferenceError(s"Failed to parse inference response: ${e.getMessage}", Cause.fail(e)))
       choice <- ZIO.fromOption(body.choices.headOption).orElseFail(InferenceError("no llm messages found in response"))
-    yield
-      val workaroundForMarkdownContent = choice.message.content.replace("```json", "").replace("```", "").trim
-      workaroundForMarkdownContent.fromJson[Set[MavenCentral.GroupArtifact]].getOrElse(Set.empty)
+      workaroundForMarkdownContent = choice.message.content.replace("```json", "").replace("```", "").trim
+      // WARN: the model's text, which the caller's query partly decides, isn't always the JSON it was asked for.
+      found  <- ZIO.fromEither(workaroundForMarkdownContent.fromJson[Set[MavenCentral.GroupArtifact]]).catchAll: error =>
+                  ZIO.logAnnotate(LogAnnotation("error", error))(ZIO.logWarning("AI search answer isn't the expected JSON")).as(Set.empty)
+    yield found
 
   private def failUnlessSuccess(resp: Response): IO[InferenceError, Unit] =
     if resp.status.isSuccess then ZIO.unit
     else
-      resp.body.asString.mapError(e => InferenceError(e.getMessage)).flatMap: errorBody =>
-        ZIO.fail(InferenceError(s"Inference request failed with status ${resp.status}: $errorBody"))
+      resp.body.asString.mapError(InferenceError.unreachable).flatMap: errorBody =>
+        ZIO.fail(InferenceError.refused(resp.status, errorBody))
 
   /** How a symbol query was matched. */
   enum Match derives CanEqual:
@@ -274,13 +293,12 @@ object SymbolSearch:
     // here) so we don't propagate `Scope` out of `search`.
     for
       _         <- aiAllowed(symbol)
-      // The provider's error (its response body) is logged, not returned.
+      // The provider's error (its response body) is logged, not returned. The query isn't on this
+      // line, which can be ERROR: the request's "Symbol search" lines have it.
       aiResults <- ZIO.scoped(aiSearch(symbol))
                      .tapError: e =>
-                       ZIO.logAnnotate(
-                         LogAnnotation("symbol", symbol),
-                         LogAnnotation("error", e.message),
-                       )(ZIO.logError("aiSearch failed"))
+                       ZIO.logAnnotate(LogAnnotation("error", e.message)):
+                         ZIO.logLevel(e.logLevel)(ZIO.logCause("aiSearch failed", e.cause))
                      .mapBoth(_ => SearchError(s"No indexed artifact has a symbol matching `$symbol`, and AI search failed. Retry later."), _.take(maxAiResults))
       _         <- ZIO.logAnnotate(
                      LogAnnotation("symbol", symbol),
@@ -314,8 +332,9 @@ object SymbolSearch:
       yield ()
 
   private def indexLatest(groupArtifact: MavenCentral.GroupArtifact): ZIO[Client & MavenCentralRepo & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & SymbolIndex & SymbolSearchGuard, Nothing, Unit] =
-    Extractor.latest(groupArtifact).flatMap: latest =>
-      indexJavadocContents(MavenCentral.GroupArtifactVersion(groupArtifact.groupId, groupArtifact.artifactId, latest))
+    AppLogging.logDefect("Index latest failed", LogAnnotation("artifact", groupArtifact.toString)):
+      Extractor.latest(groupArtifact).flatMap: latest =>
+        indexJavadocContents(MavenCentral.GroupArtifactVersion(groupArtifact.groupId, groupArtifact.artifactId, latest))
     .ignore
 
   def queryParts(query: String): List[String] =
@@ -463,8 +482,8 @@ object SymbolSearch:
         // An SQL timeout keeps its stack trace, and the log says where indexing failed.
         val (logged, failedIn) = StateMachine.Failed.unwrap(cause)
         val annotations = Set(LogAnnotation("gav", groupArtifactVersion.toString)) ++ failedIn.map(LogAnnotation("failedIn", _))
-        // A query bug is ERROR (heroku-ops reports it); a jar or an unavailable database, WARN.
+        // A query bug or a defect is ERROR (heroku-ops reports it); a jar or an unavailable database, WARN.
         ZIO.logAnnotate(annotations):
-          if Db.isQueryBug(logged) then ZIO.logErrorCause("Index load failed", logged)
+          if Db.isBug(logged) then ZIO.logErrorCause("Index load failed", logged)
           else ZIO.logWarningCause("Index load failed", logged)
       .forkDaemon.unit

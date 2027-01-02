@@ -111,6 +111,17 @@ a request, the guard's and the request-served line included, carries Heroku's
 `RequestIdSpec`). Requests without the header get none.
 Work a request forks (`forkDaemon`, such as indexing) inherits the id.
 
+Defects are ERROR with their cause, so that heroku-ops counts them (`FailureLoggingSpec`):
+
+- A request's is logged once by `AppLogging.logDefects`, innermost in
+  `Web.appWithMiddleware` so that the line has `request_id` and `client_ip`.
+- A daemon's is logged by ZIO at DEBUG only, which production drops: wrap the forked
+  effect in `AppLogging.logDefect` (or handle its whole cause). A request still waiting
+  for that daemon logs the defect too. Don't raise ZIO's `unhandledErrorLogLevel`
+  instead: it logs every fiber's typed failures (a jar that isn't found) as well.
+- Trouble that passes by itself isn't ERROR: see `Db.logQueryFailure`, `Db.isBug` and
+  `SymbolSearch.InferenceError` (throttling, 5xx and timeouts WARN, a refused key FATAL).
+
 `cache stats` carries `upstream`: outgoing requests per host and outcome
 (`2xx`, `304`, `404`, `4xx`, `5xx`, `err`) and `kb` of successful bodies since
 the previous line (`UpstreamStats`, a `ZClientAspect` on `App.clientLayer`).
@@ -1009,7 +1020,8 @@ restart on demand and unbounded CPU an outage, so:
   20, `AI_SEARCH_TOTAL` 300 per `AI_SEARCH_WINDOW` 1h, by the guard's `client_ip`
   log annotation), takes queries up to 200 characters, quotes them in the prompt
   without backticks or control characters, and indexes at most 5 suggestions.
-  Over budget is an `expected` `SearchError` (logged at INFO, not ERROR).
+  Over budget is an `expected` `SearchError` (logged at INFO, not ERROR). An answer that
+  isn't the expected JSON finds nothing and is WARN.
 - **Postgres**: `statement_timeout` 20 s on every connection (`Db.statementTimeout`;
   bulk-write transactions `set local` 120 s); 57014 is WARN, not a query bug.
   Symbol-name parts under 3 characters are dropped from `containing` (no trigram:

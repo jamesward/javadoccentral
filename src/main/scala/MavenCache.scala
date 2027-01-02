@@ -266,7 +266,7 @@ object MavenCache:
       cache   <- ZIO.service[MavenCache]
       promise <- Promise.make[Nothing, Unit]
       running <- cache.refreshing.putIfAbsent(key, promise)
-      _       <- refresh.ignoreLogged
+      _       <- AppLogging.logDefect("Maven cache refresh failed", LogAnnotation("key", key))(refresh).ignoreLogged
                    .ensuring(cache.refreshing.remove(key) *> promise.succeed(()))
                    .forkDaemon
                    .when(running.isEmpty)

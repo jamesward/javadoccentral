@@ -232,7 +232,7 @@ object SymbolSource:
       store   <- ZIO.service[SourceDocsStore]
       promise <- Promise.make[Extractor.JarError | Unavailable, Option[Int]]
       running <- store.locating.putIfAbsent(gav, promise)
-      _       <- SourceDocsStore.whenSources(gav)(locateAndSave(gav))
+      _       <- AppLogging.logDefect("Sources locate failed", LogAnnotation("gav", gav.toString))(SourceDocsStore.whenSources(gav)(locateAndSave(gav)))
                    .intoPromise(promise)
                    .ensuring(store.locating.remove(gav))
                    .forkDaemon

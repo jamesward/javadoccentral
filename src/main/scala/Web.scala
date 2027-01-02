@@ -1199,5 +1199,6 @@ object Web:
   // or tell a script from a browser. The guard (see `JavadocsGuard`) sits
   // outside everything but `requestId` (so its lines carry the id too), and every log line of a request, including "Downloading jar",
   // carries client_ip / guard_tier; it also logs a per-minute guard_stats.
+  // `logDefects` is innermost, so that a defect's line carries them all and the request line says 500.
   val appWithMiddleware: Routes[Guard & MavenCache & Extractor.JavadocCache & Extractor.SourcesCache & SourceDocsStore & Extractor.LatestCache & Client & MavenCentralRepo & SymbolIndex & HerokuInference & SymbolSearch.SymbolSearchGuard, Response] =
-    withResponseHeaders(app @@ immutableAssetNotModified @@ immutableAssetCacheHeaders) @@ Middleware.requestLogging(loggedRequestHeaders = ClientId.identifyingHeaders) @@ headStripBody @@ Guard.fromEnvironment @@ requestId
+    withResponseHeaders(app @@ AppLogging.logDefects @@ immutableAssetNotModified @@ immutableAssetCacheHeaders) @@ Middleware.requestLogging(loggedRequestHeaders = ClientId.identifyingHeaders) @@ headStripBody @@ Guard.fromEnvironment @@ requestId
